@@ -1,0 +1,15 @@
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  errors:
+    # Flutter 3.50 signale l'import Material historique comme déprécié au
+    # profit de material_ui, encore expérimental : on conserve Material stable.
+    deprecated_member_use: ignore
+    unnecessary_underscores: ignore
+    unnecessary_brace_in_string_interps: ignore
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - windows/**
+    - web/**

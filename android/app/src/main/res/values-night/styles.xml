@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Thème sombre dès le lancement, même si le système est en mode clair. -->
+    <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+        <item name="android:statusBarColor">#100F1C</item>
+        <item name="android:navigationBarColor">#100F1C</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">#100F1C</item>
+        <item name="android:statusBarColor">#100F1C</item>
+        <item name="android:navigationBarColor">#100F1C</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
