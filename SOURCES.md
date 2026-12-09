@@ -6,7 +6,7 @@ Export de `pubspec.yaml`, de tous les fichiers Dart de `lib/` et des tests de `t
 
 ```yaml
 name: showflix
-description: "ShowFlix — votre cinémathèque personnelle, 100 % locale."
+description: "ShowFlix — votre cinémathèque synchronisée, utilisable hors ligne."
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -41,6 +41,8 @@ dependencies:
   google_fonts: ^9.0.0
   fl_chart: ^1.3.2
   intl: ^0.20.3
+  supabase_flutter: ^2.18.4
+  connectivity_plus: ^7.3.2
 
 dev_dependencies:
   flutter_test:
@@ -78,19 +80,88 @@ flutter_launcher_icons:
 ## `lib/app.dart`
 
 ```dart
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/app_router.dart';
 import 'core/app_theme.dart';
+import 'providers/app_providers.dart';
+import 'providers/auth_provider.dart';
+import 'providers/social_providers.dart';
 import 'providers/settings_provider.dart';
+import 'providers/titres_provider.dart';
 
-class ShowFlixApp extends ConsumerWidget {
+class ShowFlixApp extends ConsumerStatefulWidget {
   const ShowFlixApp({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ShowFlixApp> createState() => _ShowFlixAppState();
+}
+
+class _ShowFlixAppState extends ConsumerState<ShowFlixApp>
+    with WidgetsBindingObserver {
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
+      results,
+    ) {
+      if (results.any((result) => result != ConnectivityResult.none)) {
+        _syncWhenConnected();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_connectivitySubscription?.cancel());
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncWhenConnected();
+    }
+  }
+
+  void _syncWhenConnected() {
+    unawaited(
+      _syncCurrentUser().catchError((Object error, StackTrace stackTrace) {
+        FlutterError.reportError(
+          FlutterErrorDetails(
+            exception: error,
+            stack: stackTrace,
+            library: 'ShowFlix synchronization',
+          ),
+        );
+      }),
+    );
+  }
+
+  Future<void> _syncCurrentUser() async {
+    final userId = ref.read(authProvider)?.id;
+    if (userId == null) return;
+    await ref.read(friendRepositoryProvider).getFriends(userId);
+    await ref.read(supabaseSyncServiceProvider).syncUser(userId);
+    ref
+      ..invalidate(titresProvider)
+      ..invalidate(mySharedListsProvider)
+      ..invalidate(sharedWithMeProvider)
+      ..invalidate(friendsProvider)
+      ..invalidate(friendRequestsProvider);
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final router = ref.watch(routerProvider);
 
@@ -102,10 +173,7 @@ class ShowFlixApp extends ConsumerWidget {
       themeMode: settings.themeMode,
       routerConfig: router,
       locale: const Locale('fr', 'FR'),
-      supportedLocales: const [
-        Locale('fr', 'FR'),
-        Locale('en'),
-      ],
+      supportedLocales: const [Locale('fr', 'FR'), Locale('en')],
       localizationsDelegates: const [
         GlobalMaterialLocalizations.delegate,
         GlobalWidgetsLocalizations.delegate,
@@ -276,6 +344,19 @@ class AppPalette extends ThemeExtension<AppPalette> {
     return Theme.of(context).extension<AppPalette>() ?? AppPalette.dark;
   }
 
+  /// Card surfaces in the prototype use the lowest surface in light mode and
+  /// the low surface in dark mode.
+  static Color cardSurface(BuildContext context) {
+    final palette = of(context);
+    return cardSurfaceFrom(palette, Theme.of(context).brightness);
+  }
+
+  static Color cardSurfaceFrom(AppPalette palette, Brightness brightness) {
+    return brightness == Brightness.dark
+        ? palette.surfaceLow
+        : palette.surfaceLowest;
+  }
+
   @override
   AppPalette copyWith({
     Color? background,
@@ -360,8 +441,10 @@ class AppPalette extends ThemeExtension<AppPalette> {
       secondary: mix(secondary, other.secondary),
       onSecondary: mix(onSecondary, other.onSecondary),
       secondaryContainer: mix(secondaryContainer, other.secondaryContainer),
-      onSecondaryContainer:
-          mix(onSecondaryContainer, other.onSecondaryContainer),
+      onSecondaryContainer: mix(
+        onSecondaryContainer,
+        other.onSecondaryContainer,
+      ),
       error: mix(error, other.error),
       onError: mix(onError, other.onError),
       errorContainer: mix(errorContainer, other.errorContainer),
@@ -412,6 +495,7 @@ import 'package:go_router/go_router.dart';
 import '../providers/auth_provider.dart';
 import '../screens/auth/avatar_picker_screen.dart';
 import '../screens/auth/login_screen.dart';
+import '../screens/auth/login_transition_screen.dart';
 import '../screens/auth/register_screen.dart';
 import '../screens/dashboard/dashboard_screen.dart';
 import '../screens/lists/shared_list_detail_screen.dart';
@@ -425,6 +509,7 @@ import '../screens/shell/main_shell.dart';
 import '../screens/titles/titre_detail_screen.dart';
 import '../screens/titles/titre_form_screen.dart';
 import '../screens/titles/titles_list_screen.dart';
+import '../data/models/user_profile.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final refresh = _AuthRefreshNotifier(ref);
@@ -437,19 +522,46 @@ final routerProvider = Provider<GoRouter>((ref) {
       final user = ref.read(authProvider);
       final location = state.matchedLocation;
       final isAuthRoute = location == '/login' || location == '/register';
+      final isLoginTransition = location == '/connexion';
+      if (isLoginTransition && user == null && state.extra is! UserProfile) {
+        return '/login';
+      }
+      final isReturningToSignup =
+          location == '/register' &&
+          state.uri.queryParameters['returnFromAvatar'] == 'true';
+      final isCompletingSignup =
+          location == '/register' &&
+          ref.read(authProvider.notifier).registrationInProgress;
 
-      if (user == null && !isAuthRoute) return '/login';
-      if (user != null && isAuthRoute) return '/accueil';
+      if (user == null && !isAuthRoute && !isLoginTransition) return '/login';
+      if (user != null &&
+          isAuthRoute &&
+          !isReturningToSignup &&
+          !isCompletingSignup) {
+        return '/accueil';
+      }
       return null;
     },
     routes: [
+      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
       GoRoute(
-        path: '/login',
-        builder: (context, state) => const LoginScreen(),
+        path: '/connexion',
+        builder: (context, state) {
+          final extraProfile = state.extra;
+          final profile = extraProfile is UserProfile
+              ? extraProfile
+              : ref.read(authProvider);
+          return profile == null
+              ? const LoginScreen()
+              : LoginTransitionScreen(profile: profile);
+        },
       ),
       GoRoute(
         path: '/register',
-        builder: (context, state) => const RegisterScreen(),
+        builder: (context, state) => SignupScreen(
+          returnFromAvatar:
+              state.uri.queryParameters['returnFromAvatar'] == 'true',
+        ),
       ),
       GoRoute(
         path: '/avatar',
@@ -704,23 +816,20 @@ abstract final class AppTheme {
             : SystemUiOverlayStyle.dark,
       ),
       cardTheme: CardThemeData(
-        color: p.surfaceLowest,
+        color: AppPalette.cardSurfaceFrom(p, brightness),
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(12),
           side: BorderSide(color: p.outlineVariant),
         ),
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: p.surfaceLowest,
+        backgroundColor: AppPalette.cardSurfaceFrom(p, brightness),
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        titleTextStyle: GoogleFonts.anton(
-          fontSize: 22,
-          color: p.onSurface,
-        ),
+        titleTextStyle: GoogleFonts.anton(fontSize: 22, color: p.onSurface),
         contentTextStyle: GoogleFonts.oswald(
           fontSize: 15,
           height: 1.45,
@@ -728,9 +837,9 @@ abstract final class AppTheme {
         ),
       ),
       bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: p.surfaceLowest,
+        backgroundColor: AppPalette.cardSurfaceFrom(p, brightness),
         surfaceTintColor: Colors.transparent,
-        modalBackgroundColor: p.surfaceLowest,
+        modalBackgroundColor: AppPalette.cardSurfaceFrom(p, brightness),
         modalBarrierColor: Colors.black.withValues(alpha: 0.55),
         showDragHandle: true,
         dragHandleColor: p.outlineVariant,
@@ -741,10 +850,7 @@ abstract final class AppTheme {
       inputDecorationTheme: InputDecorationThemeData(
         filled: true,
         fillColor: p.surfaceLowest,
-        hintStyle: GoogleFonts.oswald(
-          fontSize: 15,
-          color: p.outline,
-        ),
+        hintStyle: GoogleFonts.oswald(fontSize: 15, color: p.outline),
         labelStyle: GoogleFonts.oswald(
           fontSize: 14,
           fontWeight: FontWeight.w500,
@@ -757,8 +863,10 @@ abstract final class AppTheme {
         ),
         prefixIconColor: p.onSurfaceVariant,
         suffixIconColor: p.onSurfaceVariant,
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 16,
+          vertical: 16,
+        ),
         border: inputBorder(p.outlineVariant),
         enabledBorder: inputBorder(p.outlineVariant),
         focusedBorder: inputBorder(p.secondary, width: 2),
@@ -877,11 +985,8 @@ abstract final class AppTheme {
         space: 1,
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: isDark ? p.surfaceHigh : p.secondary,
-        contentTextStyle: GoogleFonts.oswald(
-          fontSize: 14,
-          color: Colors.white,
-        ),
+        backgroundColor: p.surfaceHigh,
+        contentTextStyle: GoogleFonts.oswald(fontSize: 14, color: Colors.white),
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
         insetPadding: const EdgeInsets.all(16),
@@ -948,11 +1053,11 @@ String formatDuration(int minutes) {
   if (minutes < 60) return '${minutes}m';
   final hours = minutes ~/ 60;
   final rest = minutes % 60;
-  return rest == 0 ? '${hours}h' : '${hours}h ${rest.toString().padLeft(2, '0')}m';
+  return '${hours}h ${rest.toString().padLeft(2, '0')}m';
 }
 
 String formatTotalDuration(int minutes) {
-  if (minutes <= 0) return '0h';
+  if (minutes <= 0) return '0m';
   final hours = minutes ~/ 60;
   final rest = minutes % 60;
   if (hours == 0) return '${rest}m';
@@ -987,6 +1092,21 @@ String formatDateInput(DateTime date) {
 
 String formatCount(int count, String singular, [String? plural]) {
   return '$count ${count > 1 ? (plural ?? '${singular}s') : singular}';
+}
+```
+
+## `lib/core/supabase_config.dart`
+
+```dart
+abstract final class SupabaseConfig {
+  static const url = String.fromEnvironment(
+    'SUPABASE_URL',
+    defaultValue: 'https://oulevbspnoktntneaedu.supabase.co',
+  );
+  static const publishableKey = String.fromEnvironment(
+    'SUPABASE_PUBLISHABLE_KEY',
+    defaultValue: 'sb_publishable_uuS7p6HxrEFVSLpTfv3S8w_qgdCQh5E',
+  );
 }
 ```
 
@@ -1093,7 +1213,7 @@ class AppDatabase {
 
   static final AppDatabase instance = AppDatabase._();
   static const databaseName = 'showflix_v2.db';
-  static const schemaVersion = 1;
+  static const schemaVersion = 6;
 
   Database? _database;
 
@@ -1120,6 +1240,7 @@ class AppDatabase {
           await db.execute('''
             CREATE TABLE profiles (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
+              supabase_user_id TEXT UNIQUE,
               pseudo TEXT NOT NULL COLLATE NOCASE UNIQUE,
               password_hash TEXT NOT NULL,
               password_salt TEXT NOT NULL,
@@ -1155,12 +1276,12 @@ class AppDatabase {
               image_path TEXT,
               tmdb_id INTEGER,
               date_ajout TEXT NOT NULL,
+              remote_id TEXT,
+              modified_at TEXT NOT NULL DEFAULT '',
               FOREIGN KEY (user_id) REFERENCES profiles (id) ON DELETE CASCADE
             )
           ''');
-          await db.execute(
-            'CREATE INDEX idx_titres_user ON titres (user_id)',
-          );
+          await db.execute('CREATE INDEX idx_titres_user ON titres (user_id)');
 
           await db.execute('''
             CREATE TABLE shared_lists (
@@ -1170,6 +1291,9 @@ class AppDatabase {
               description TEXT NOT NULL DEFAULT '',
               is_public INTEGER NOT NULL DEFAULT 1,
               created_at TEXT NOT NULL,
+              remote_id TEXT,
+              share_token TEXT,
+              modified_at TEXT NOT NULL DEFAULT '',
               FOREIGN KEY (owner_id) REFERENCES profiles (id) ON DELETE CASCADE
             )
           ''');
@@ -1183,6 +1307,8 @@ class AppDatabase {
               list_id INTEGER NOT NULL,
               data TEXT NOT NULL,
               added_at TEXT NOT NULL,
+              remote_id TEXT,
+              modified_at TEXT NOT NULL DEFAULT '',
               FOREIGN KEY (list_id) REFERENCES shared_lists (id) ON DELETE CASCADE
             )
           ''');
@@ -1194,12 +1320,89 @@ class AppDatabase {
             CREATE TABLE friendships (
               user_id INTEGER NOT NULL,
               friend_id INTEGER NOT NULL,
+              remote_id TEXT,
+              status TEXT NOT NULL DEFAULT 'accepted'
+                CHECK (status IN ('pending', 'accepted', 'removed')),
               created_at TEXT NOT NULL,
               PRIMARY KEY (user_id, friend_id),
               FOREIGN KEY (user_id) REFERENCES profiles (id) ON DELETE CASCADE,
               FOREIGN KEY (friend_id) REFERENCES profiles (id) ON DELETE CASCADE
             )
           ''');
+          await db.execute('''
+            CREATE TABLE sync_tombstones (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              entity TEXT NOT NULL,
+              remote_id TEXT NOT NULL,
+              owner_remote_id TEXT NOT NULL,
+              deleted_at TEXT NOT NULL,
+              UNIQUE (entity, remote_id)
+            )
+          ''');
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 3) {
+            await db.delete('titres');
+            await db.execute('DROP TABLE IF EXISTS sample_seeded_profiles');
+          }
+          if (oldVersion < 4) {
+            await db.execute(
+              'ALTER TABLE profiles ADD COLUMN supabase_user_id TEXT',
+            );
+            await db.execute(
+              'CREATE UNIQUE INDEX idx_profiles_supabase_user '
+              'ON profiles (supabase_user_id)',
+            );
+          }
+          if (oldVersion < 5) {
+            await db.execute(
+              "ALTER TABLE friendships ADD COLUMN status TEXT NOT NULL "
+              "DEFAULT 'accepted'",
+            );
+            await db.execute(
+              'ALTER TABLE friendships ADD COLUMN remote_id TEXT',
+            );
+          }
+          if (oldVersion < 6) {
+            await db.execute('ALTER TABLE titres ADD COLUMN remote_id TEXT');
+            await db.execute(
+              "ALTER TABLE titres ADD COLUMN modified_at TEXT NOT NULL DEFAULT ''",
+            );
+            await db.execute(
+              'UPDATE titres SET modified_at = date_ajout WHERE modified_at = \'\'',
+            );
+            await db.execute(
+              'ALTER TABLE shared_lists ADD COLUMN remote_id TEXT',
+            );
+            await db.execute(
+              'ALTER TABLE shared_lists ADD COLUMN share_token TEXT',
+            );
+            await db.execute(
+              "ALTER TABLE shared_lists ADD COLUMN modified_at TEXT NOT NULL DEFAULT ''",
+            );
+            await db.execute(
+              'UPDATE shared_lists SET modified_at = created_at WHERE modified_at = \'\'',
+            );
+            await db.execute(
+              'ALTER TABLE shared_list_items ADD COLUMN remote_id TEXT',
+            );
+            await db.execute(
+              "ALTER TABLE shared_list_items ADD COLUMN modified_at TEXT NOT NULL DEFAULT ''",
+            );
+            await db.execute(
+              'UPDATE shared_list_items SET modified_at = added_at WHERE modified_at = \'\'',
+            );
+            await db.execute('''
+              CREATE TABLE sync_tombstones (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
+                owner_remote_id TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                UNIQUE (entity, remote_id)
+              )
+            ''');
+          }
         },
       ),
     );
@@ -1275,6 +1478,9 @@ class SharedList {
     this.ownerPseudo,
     this.ownerAvatar,
     this.itemCount = 0,
+    this.remoteId,
+    this.shareToken,
+    this.modifiedAt,
   });
 
   final int? id;
@@ -1286,6 +1492,9 @@ class SharedList {
   final String? ownerPseudo;
   final String? ownerAvatar;
   final int itemCount;
+  final String? remoteId;
+  final String? shareToken;
+  final DateTime? modifiedAt;
 
   SharedList copyWith({
     int? id,
@@ -1297,6 +1506,9 @@ class SharedList {
     String? ownerPseudo,
     String? ownerAvatar,
     int? itemCount,
+    String? remoteId,
+    String? shareToken,
+    DateTime? modifiedAt,
   }) {
     return SharedList(
       id: id ?? this.id,
@@ -1308,17 +1520,23 @@ class SharedList {
       ownerPseudo: ownerPseudo ?? this.ownerPseudo,
       ownerAvatar: ownerAvatar ?? this.ownerAvatar,
       itemCount: itemCount ?? this.itemCount,
+      remoteId: remoteId ?? this.remoteId,
+      shareToken: shareToken ?? this.shareToken,
+      modifiedAt: modifiedAt ?? this.modifiedAt,
     );
   }
 
   Map<String, Object?> toMap() => {
-        if (id != null) 'id': id,
-        'owner_id': ownerId,
-        'nom': nom,
-        'description': description,
-        'is_public': isPublic ? 1 : 0,
-        'created_at': createdAt.toIso8601String(),
-      };
+    if (id != null) 'id': id,
+    'owner_id': ownerId,
+    'nom': nom,
+    'description': description,
+    'is_public': isPublic ? 1 : 0,
+    'created_at': createdAt.toIso8601String(),
+    'remote_id': remoteId,
+    'share_token': shareToken,
+    'modified_at': (modifiedAt ?? createdAt).toIso8601String(),
+  };
 
   factory SharedList.fromMap(Map<String, Object?> map) {
     return SharedList(
@@ -1329,10 +1547,13 @@ class SharedList {
       isPublic: (map['is_public'] as int? ?? 1) == 1,
       createdAt:
           DateTime.tryParse(map['created_at'] as String? ?? '') ??
-              DateTime.now(),
+          DateTime.now(),
       ownerPseudo: map['owner_pseudo'] as String?,
       ownerAvatar: map['owner_avatar'] as String?,
       itemCount: (map['item_count'] as num?)?.toInt() ?? 0,
+      remoteId: map['remote_id'] as String?,
+      shareToken: map['share_token'] as String?,
+      modifiedAt: DateTime.tryParse(map['modified_at'] as String? ?? ''),
     );
   }
 }
@@ -1352,11 +1573,11 @@ class SharedListItem {
   final DateTime addedAt;
 
   Map<String, Object?> toMap() => {
-        if (id != null) 'id': id,
-        'list_id': listId,
-        'data': jsonEncode(titre.toJson()),
-        'added_at': addedAt.toIso8601String(),
-      };
+    if (id != null) 'id': id,
+    'list_id': listId,
+    'data': jsonEncode(titre.toJson()),
+    'added_at': addedAt.toIso8601String(),
+  };
 
   factory SharedListItem.fromMap(Map<String, Object?> map) {
     Titre titre;
@@ -1382,8 +1603,7 @@ class SharedListItem {
       listId: map['list_id'] as int? ?? 0,
       titre: titre,
       addedAt:
-          DateTime.tryParse(map['added_at'] as String? ?? '') ??
-              DateTime.now(),
+          DateTime.tryParse(map['added_at'] as String? ?? '') ?? DateTime.now(),
     );
   }
 }
@@ -1526,7 +1746,7 @@ class Titre {
   String get progressLabel {
     if (!isSerie) return typeLabel;
     if (saison == null) return typeLabel;
-    final episodePart = episode == null ? '' : ' · Ép. $episode';
+    final episodePart = episode == null ? '' : ' · Ép.$episode';
     return 'S$saison$episodePart';
   }
 
@@ -1654,37 +1874,38 @@ class Titre {
       tmdbId: map['tmdb_id'] as int?,
       dateAjout:
           DateTime.tryParse(map['date_ajout'] as String? ?? '') ??
-              DateTime.now(),
+          DateTime.now(),
     );
   }
 
   /// Snapshot complet utilisé par les listes partagées.
   Map<String, Object?> toJson() => {
-        'nom': nom,
-        'type': type.name,
-        'genres': genres,
-        'annee': annee,
-        'duree': duree,
-        'plateforme': plateforme,
-        'realisateur': realisateur,
-        'acteurs': acteurs,
-        'synopsis': synopsis,
-        'saison': saison,
-        'episode': episode,
-        'vu': vu,
-        'note': note,
-        'date_visionnage': dateVisionnage?.toIso8601String(),
-        'image_path': imagePath,
-        'tmdb_id': tmdbId,
-        'date_ajout': dateAjout.toIso8601String(),
-      };
+    'nom': nom,
+    'type': type.name,
+    'genres': genres,
+    'annee': annee,
+    'duree': duree,
+    'plateforme': plateforme,
+    'realisateur': realisateur,
+    'acteurs': acteurs,
+    'synopsis': synopsis,
+    'saison': saison,
+    'episode': episode,
+    'vu': vu,
+    'note': note,
+    'date_visionnage': dateVisionnage?.toIso8601String(),
+    'image_path': imagePath,
+    'tmdb_id': tmdbId,
+    'date_ajout': dateAjout.toIso8601String(),
+  };
 
   factory Titre.fromJson(Map<String, Object?> json) {
     return Titre(
       userId: 0,
       nom: json['nom'] as String? ?? '',
       type: TitreType.fromDb(json['type'] as String?),
-      genres: (json['genres'] as List?)?.map((e) => e.toString()).toList() ??
+      genres:
+          (json['genres'] as List?)?.map((e) => e.toString()).toList() ??
           const [],
       annee: (json['annee'] as num?)?.toInt() ?? 0,
       duree: (json['duree'] as num?)?.toInt() ?? 0,
@@ -1696,13 +1917,14 @@ class Titre {
       episode: (json['episode'] as num?)?.toInt(),
       vu: json['vu'] == true,
       note: (json['note'] as num?)?.toDouble(),
-      dateVisionnage:
-          DateTime.tryParse(json['date_visionnage'] as String? ?? ''),
+      dateVisionnage: DateTime.tryParse(
+        json['date_visionnage'] as String? ?? '',
+      ),
       imagePath: json['image_path'] as String?,
       tmdbId: (json['tmdb_id'] as num?)?.toInt(),
       dateAjout:
           DateTime.tryParse(json['date_ajout'] as String? ?? '') ??
-              DateTime.now(),
+          DateTime.now(),
     );
   }
 
@@ -1715,11 +1937,12 @@ class Titre {
 ```dart
 import 'package:flutter/material.dart';
 
-/// Compte local ShowFlix. Aucune donnée ne quitte l'appareil.
+/// Profil mis en cache localement, associé à un compte Supabase si disponible.
 @immutable
 class UserProfile {
   const UserProfile({
     this.id,
+    this.supabaseUserId,
     required this.pseudo,
     required this.passwordHash,
     required this.passwordSalt,
@@ -1734,6 +1957,7 @@ class UserProfile {
   });
 
   final int? id;
+  final String? supabaseUserId;
   final String pseudo;
   final String passwordHash;
   final String passwordSalt;
@@ -1758,6 +1982,7 @@ class UserProfile {
 
   UserProfile copyWith({
     int? id,
+    String? supabaseUserId,
     String? pseudo,
     String? passwordHash,
     String? passwordSalt,
@@ -1772,6 +1997,7 @@ class UserProfile {
   }) {
     return UserProfile(
       id: id ?? this.id,
+      supabaseUserId: supabaseUserId ?? this.supabaseUserId,
       pseudo: pseudo ?? this.pseudo,
       passwordHash: passwordHash ?? this.passwordHash,
       passwordSalt: passwordSalt ?? this.passwordSalt,
@@ -1779,8 +2005,7 @@ class UserProfile {
       avatar: avatar == _unset ? this.avatar : avatar as String?,
       bio: bio ?? this.bio,
       isPublic: isPublic ?? this.isPublic,
-      notificationsEnabled:
-          notificationsEnabled ?? this.notificationsEnabled,
+      notificationsEnabled: notificationsEnabled ?? this.notificationsEnabled,
       autoplayTrailers: autoplayTrailers ?? this.autoplayTrailers,
       darkMode: darkMode ?? this.darkMode,
       createdAt: createdAt ?? this.createdAt,
@@ -1790,6 +2015,7 @@ class UserProfile {
   Map<String, Object?> toMap() {
     return {
       if (id != null) 'id': id,
+      'supabase_user_id': supabaseUserId,
       'pseudo': pseudo,
       'password_hash': passwordHash,
       'password_salt': passwordSalt,
@@ -1807,6 +2033,7 @@ class UserProfile {
   factory UserProfile.fromMap(Map<String, Object?> map) {
     return UserProfile(
       id: map['id'] as int?,
+      supabaseUserId: map['supabase_user_id'] as String?,
       pseudo: map['pseudo'] as String? ?? '',
       passwordHash: map['password_hash'] as String? ?? '',
       passwordSalt: map['password_salt'] as String? ?? '',
@@ -1814,13 +2041,12 @@ class UserProfile {
       avatar: map['avatar'] as String?,
       bio: map['bio'] as String? ?? '',
       isPublic: (map['is_public'] as int? ?? 1) == 1,
-      notificationsEnabled:
-          (map['notifications_enabled'] as int? ?? 1) == 1,
+      notificationsEnabled: (map['notifications_enabled'] as int? ?? 1) == 1,
       autoplayTrailers: (map['autoplay_trailers'] as int? ?? 0) == 1,
       darkMode: (map['dark_mode'] as int? ?? 1) == 1,
       createdAt:
           DateTime.tryParse(map['created_at'] as String? ?? '') ??
-              DateTime.now(),
+          DateTime.now(),
     );
   }
 
@@ -1836,6 +2062,7 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
 
 import '../database/app_database.dart';
 import '../models/user_profile.dart';
@@ -1849,13 +2076,18 @@ class AuthException implements Exception {
 }
 
 class AuthRepository {
-  AuthRepository(this._database);
+  AuthRepository(this._database, [this._supabase]);
 
   final AppDatabase _database;
+  final supabase.SupabaseClient? _supabase;
 
   Future<List<UserProfile>> getProfiles() async {
     final db = await _database.database;
-    final rows = await db.query('profiles', orderBy: 'created_at ASC');
+    final rows = await db.query(
+      'profiles',
+      where: "password_hash != ''",
+      orderBy: 'created_at ASC',
+    );
     return rows.map(UserProfile.fromMap).toList();
   }
 
@@ -1909,17 +2141,21 @@ class AuthRepository {
       createdAt: DateTime.now(),
     );
 
+    final remoteUserId = await _createRemoteAccount(
+      pseudo: cleanPseudo,
+      password: password,
+    );
+    final remoteProfile = profile.copyWith(supabaseUserId: remoteUserId);
+    await _upsertRemoteProfile(remoteProfile);
     final db = await _database.database;
     try {
-      final id = await db.insert('profiles', profile.toMap());
-      return profile.copyWith(id: id);
+      final id = await db.insert('profiles', remoteProfile.toMap());
+      return remoteProfile.copyWith(id: id);
     } on DatabaseException catch (error) {
       if (error.isUniqueConstraintError()) {
         throw const AuthException('Ce pseudonyme est déjà utilisé.');
       }
-      throw const AuthException(
-        'Impossible de créer le compte. Réessayez.',
-      );
+      throw const AuthException('Impossible de créer le compte. Réessayez.');
     }
   }
 
@@ -1937,9 +2173,120 @@ class AuthRepository {
       throw const AuthException('Mot de passe incorrect.');
     }
 
-    final updated = fresh.copyWith(rememberMe: rememberMe);
+    final remoteUserId = await _signInOrCreateRemote(
+      pseudo: fresh.pseudo,
+      password: password,
+    );
+    final updated = fresh.copyWith(
+      rememberMe: rememberMe,
+      supabaseUserId: remoteUserId ?? fresh.supabaseUserId,
+    );
     await updateProfile(updated);
+    if (remoteUserId != null) await _upsertRemoteProfile(updated);
     return updated;
+  }
+
+  Future<UserProfile> loginByPseudo({
+    required String pseudo,
+    required String password,
+    required bool rememberMe,
+  }) async {
+    final cleanPseudo = pseudo.trim();
+    if (cleanPseudo.isEmpty || password.isEmpty) {
+      throw const AuthException('Saisissez votre pseudonyme et mot de passe.');
+    }
+
+    final client = _supabase;
+    if (client == null) {
+      throw const AuthException(
+        'La connexion multi-appareils n’est pas configurée.',
+      );
+    }
+
+    late final supabase.AuthResponse response;
+    try {
+      response = await _signInRemote(pseudo: cleanPseudo, password: password);
+    } on supabase.AuthRetryableFetchException {
+      throw const AuthException(
+        'Connexion Internet requise pour ce compte sur cet appareil.',
+      );
+    } on supabase.AuthApiException catch (error) {
+      if (_isInvalidCredentials(error)) {
+        throw const AuthException('Pseudonyme ou mot de passe incorrect.');
+      }
+      throw AuthException('Connexion Supabase impossible : ${error.message}');
+    }
+    final user = response.user;
+    if (user == null) {
+      throw const AuthException('Compte Supabase introuvable.');
+    }
+
+    final db = await _database.database;
+    final localRows = await db.query(
+      'profiles',
+      where: 'supabase_user_id = ?',
+      whereArgs: [user.id],
+      limit: 1,
+    );
+    if (localRows.isNotEmpty) {
+      final local = UserProfile.fromMap(localRows.first);
+      final updated = local.copyWith(rememberMe: rememberMe);
+      await updateProfile(updated);
+      await _upsertRemoteProfile(updated);
+      return updated;
+    }
+
+    final legacyRows = await db.query(
+      'profiles',
+      where: 'pseudo = ? COLLATE NOCASE',
+      whereArgs: [cleanPseudo],
+      limit: 1,
+    );
+    if (legacyRows.isNotEmpty) {
+      final legacy = UserProfile.fromMap(legacyRows.first);
+      if (!await verifyPassword(legacy, password)) {
+        throw const AuthException(
+          'Un profil local porte ce pseudonyme avec un autre mot de passe.',
+        );
+      }
+      final linked = legacy.copyWith(
+        supabaseUserId: user.id,
+        rememberMe: rememberMe,
+      );
+      await updateProfile(linked);
+      await _upsertRemoteProfile(linked);
+      return linked;
+    }
+
+    final remoteRows = await client
+        .from('profiles')
+        .select()
+        .eq('id', user.id)
+        .maybeSingle();
+    if (remoteRows == null) {
+      await client.from('profiles').insert({
+        'id': user.id,
+        'pseudo': cleanPseudo,
+      });
+    }
+
+    final profileRow = remoteRows;
+    final salt = _generateSalt();
+    final profile = UserProfile(
+      supabaseUserId: user.id,
+      pseudo: profileRow?['pseudo'] as String? ?? cleanPseudo,
+      passwordHash: _hashPassword(password, salt),
+      passwordSalt: salt,
+      rememberMe: rememberMe,
+      avatar: profileRow?['avatar'] as String?,
+      bio: profileRow?['bio'] as String? ?? '',
+      isPublic: profileRow?['is_public'] as bool? ?? true,
+      createdAt:
+          DateTime.tryParse(profileRow?['created_at'] as String? ?? '') ??
+          DateTime.now(),
+    );
+    final id = await db.insert('profiles', profile.toMap());
+    return profile.copyWith(id: id);
   }
 
   Future<UserProfile> loginRemembered(UserProfile profile) async {
@@ -1976,7 +2323,26 @@ class AuthRepository {
     if (await pseudoExists(pseudo, exceptId: profile.id)) {
       throw const AuthException('Ce pseudonyme est déjà utilisé.');
     }
-    await updateProfile(profile.copyWith(pseudo: pseudo.trim()));
+    final cleanPseudo = pseudo.trim();
+    final remoteId = profile.supabaseUserId;
+    if (_supabase != null && remoteId != null) {
+      await _supabase
+          .from('profiles')
+          .update({'pseudo': cleanPseudo})
+          .eq('id', remoteId);
+      try {
+        await _supabase.auth.updateUser(
+          supabase.UserAttributes(email: _loginEmail(cleanPseudo)),
+        );
+      } on supabase.AuthException {
+        await _supabase
+            .from('profiles')
+            .update({'pseudo': profile.pseudo})
+            .eq('id', remoteId);
+        rethrow;
+      }
+    }
+    await updateProfile(profile.copyWith(pseudo: cleanPseudo));
   }
 
   Future<bool> verifyPassword(UserProfile profile, String password) async {
@@ -1987,6 +2353,134 @@ class AuthRepository {
   Future<void> deleteProfile(int id) async {
     final db = await _database.database;
     await db.delete('profiles', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<String> _createRemoteAccount({
+    required String pseudo,
+    required String password,
+  }) async {
+    final client = _supabase;
+    if (client == null) {
+      throw const AuthException(
+        'Une connexion Internet est requise pour créer un compte.',
+      );
+    }
+
+    try {
+      final response = await client.auth.signUp(
+        email: _loginEmail(pseudo),
+        password: password,
+      );
+      final user = response.user;
+      if (user == null || response.session == null) {
+        throw const AuthException(
+          'La création distante a réussi sans session. Vérifiez que '
+          '« Confirm email » est désactivé dans Supabase.',
+        );
+      }
+      return user.id;
+    } on supabase.AuthRetryableFetchException {
+      throw const AuthException(
+        'Connexion Internet requise : le compte n’a pas été créé. '
+        'Vérifiez votre réseau puis réessayez.',
+      );
+    } on supabase.AuthApiException catch (error) {
+      if (_isDuplicateAccount(error)) {
+        throw const AuthException('Ce pseudonyme est déjà utilisé en ligne.');
+      }
+      throw AuthException('Inscription Supabase impossible : ${error.message}');
+    }
+  }
+
+  Future<String?> _signInOrCreateRemote({
+    required String pseudo,
+    required String password,
+  }) async {
+    final client = _supabase;
+    if (client == null) return null;
+
+    try {
+      final response = await _signInRemote(pseudo: pseudo, password: password);
+      return response.user?.id;
+    } on supabase.AuthRetryableFetchException {
+      return null;
+    } on supabase.AuthApiException catch (error) {
+      if (!_isInvalidCredentials(error)) {
+        throw AuthException('Connexion Supabase impossible : ${error.message}');
+      }
+    }
+
+    try {
+      final response = await client.auth.signUp(
+        email: _loginEmail(pseudo),
+        password: password,
+      );
+      final user = response.user;
+      if (user == null || response.session == null) {
+        throw const AuthException(
+          'La création distante a réussi sans session. Vérifiez que '
+          '« Confirm email » est désactivé dans Supabase.',
+        );
+      }
+      return user.id;
+    } on supabase.AuthRetryableFetchException {
+      return null;
+    } on supabase.AuthApiException catch (error) {
+      if (_isDuplicateAccount(error)) {
+        throw const AuthException(
+          'Le mot de passe de ce compte ne correspond pas au compte en ligne.',
+        );
+      }
+      throw AuthException('Connexion Supabase impossible : ${error.message}');
+    }
+  }
+
+  Future<supabase.AuthResponse> _signInRemote({
+    required String pseudo,
+    required String password,
+  }) async {
+    final client = _supabase;
+    if (client == null) {
+      throw const AuthException('La connexion Supabase n’est pas configurée.');
+    }
+    return client.auth.signInWithPassword(
+      email: _loginEmail(pseudo),
+      password: password,
+    );
+  }
+
+  Future<void> _upsertRemoteProfile(UserProfile profile) async {
+    final client = _supabase;
+    final remoteId = profile.supabaseUserId;
+    if (client == null || remoteId == null) return;
+
+    await client.from('profiles').upsert({
+      'id': remoteId,
+      'pseudo': profile.pseudo,
+      'avatar': profile.avatar,
+      'bio': profile.bio,
+      'is_public': profile.isPublic,
+      'created_at': profile.createdAt.toUtc().toIso8601String(),
+    });
+  }
+
+  String _loginEmail(String pseudo) {
+    final normalized = pseudo.trim().toLowerCase();
+    final encoded = base64Url
+        .encode(utf8.encode(normalized))
+        .replaceAll('=', '');
+    return 'u$encoded@users.showflix.invalid';
+  }
+
+  bool _isInvalidCredentials(supabase.AuthApiException error) {
+    return error.message.toLowerCase().contains('invalid login credentials');
+  }
+
+  bool _isDuplicateAccount(supabase.AuthApiException error) {
+    final message = error.message.toLowerCase();
+    return message.contains('already registered') ||
+        message.contains('already exists') ||
+        message.contains('user already');
   }
 
   String _generateSalt() {
@@ -2013,38 +2507,92 @@ class AuthRepository {
 ## `lib/data/repositories/friend_repository.dart`
 
 ```dart
+import 'package:http/http.dart' show ClientException;
 import 'package:sqflite/sqflite.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
 
 import '../database/app_database.dart';
 import '../models/user_profile.dart';
 
 class FriendRepository {
-  FriendRepository(this._database);
+  FriendRepository(this._database, [this._supabase]);
 
   final AppDatabase _database;
+  final supabase.SupabaseClient? _supabase;
 
   Future<List<UserProfile>> getFriends(int userId) async {
+    await _syncRemote(userId);
     final db = await _database.database;
     final rows = await db.rawQuery(
       '''SELECT p.* FROM profiles p
          INNER JOIN friendships f ON f.friend_id = p.id
-         WHERE f.user_id = ?
+         WHERE f.user_id = ? AND f.status = 'accepted'
          ORDER BY p.pseudo COLLATE NOCASE ASC''',
       [userId],
     );
     return rows.map(UserProfile.fromMap).toList();
   }
 
+  Future<List<UserProfile>> getFriendRequests(int userId) async {
+    await _syncRemote(userId);
+    final db = await _database.database;
+    final rows = await db.rawQuery(
+      '''SELECT p.* FROM profiles p
+         INNER JOIN friendships f ON f.user_id = p.id
+         WHERE f.friend_id = ? AND f.status = 'pending'
+         ORDER BY f.created_at DESC''',
+      [userId],
+    );
+    return rows.map(UserProfile.fromMap).toList();
+  }
+
   Future<List<UserProfile>> getSuggestions(int userId) async {
+    await _syncRemote(userId);
     final db = await _database.database;
     final rows = await db.rawQuery(
       '''SELECT * FROM profiles
          WHERE id != ?
-           AND id NOT IN (SELECT friend_id FROM friendships WHERE user_id = ?)
+           AND id NOT IN (
+             SELECT CASE WHEN user_id = ? THEN friend_id ELSE user_id END
+             FROM friendships
+             WHERE (user_id = ? OR friend_id = ?)
+               AND status IN ('pending', 'accepted')
+           )
          ORDER BY pseudo COLLATE NOCASE ASC''',
-      [userId, userId],
+      [userId, userId, userId, userId],
     );
     return rows.map(UserProfile.fromMap).toList();
+  }
+
+  Future<List<UserProfile>> searchByPseudo(int userId, String query) async {
+    final cleanQuery = query.trim();
+    if (cleanQuery.length < 2) return const [];
+    final client = _supabase;
+    if (client == null) {
+      throw StateError('La recherche d’amis nécessite une connexion Internet.');
+    }
+    final current = await getProfile(userId);
+    final currentRemoteId = current?.supabaseUserId;
+    if (currentRemoteId == null ||
+        client.auth.currentUser?.id != currentRemoteId) {
+      throw StateError(
+        'Connectez-vous à votre compte en ligne pour rechercher des amis.',
+      );
+    }
+
+    final result = await client.rpc(
+      'search_profiles_by_pseudo',
+      params: {'p_query': cleanQuery},
+    );
+    final profiles = <UserProfile>[];
+    for (final value in result as List) {
+      final row = Map<String, dynamic>.from(value as Map);
+      final profile = await _cacheRemoteProfile(row);
+      if (profile.id == null || profile.id == userId) continue;
+      if (await relationshipStatus(userId, profile.id!) != null) continue;
+      profiles.add(profile);
+    }
+    return profiles;
   }
 
   Future<UserProfile?> getProfile(int id) async {
@@ -2064,52 +2612,120 @@ class FriendRepository {
     final rows = await db.query(
       'friendships',
       columns: ['user_id'],
-      where: 'user_id = ? AND friend_id = ?',
-      whereArgs: [userId, friendId],
+      where: 'user_id = ? AND friend_id = ? AND status = ?',
+      whereArgs: [userId, friendId, 'accepted'],
       limit: 1,
     );
     return rows.isNotEmpty;
   }
 
+  Future<String?> relationshipStatus(int userId, int friendId) async {
+    final db = await _database.database;
+    final rows = await db.query(
+      'friendships',
+      where:
+          '((user_id = ? AND friend_id = ?) OR '
+          '(user_id = ? AND friend_id = ?)) AND status != ?',
+      whereArgs: [userId, friendId, friendId, userId, 'removed'],
+    );
+    if (rows.any((row) => row['status'] == 'accepted')) return 'accepted';
+    for (final row in rows) {
+      if (row['status'] != 'pending') continue;
+      return row['user_id'] == userId ? 'outgoing' : 'incoming';
+    }
+    return null;
+  }
+
   Future<void> addFriend(int userId, int friendId) async {
     if (userId == friendId) return;
     final db = await _database.database;
-    final now = DateTime.now().toIso8601String();
+    final existing = await db.query(
+      'friendships',
+      where: 'user_id = ? AND friend_id = ?',
+      whereArgs: [userId, friendId],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      final status = existing.first['status'] as String?;
+      if (status == 'pending' || status == 'accepted') return;
+      await db.update(
+        'friendships',
+        {
+          'status': 'pending',
+          'remote_id': null,
+          'created_at': DateTime.now().toIso8601String(),
+        },
+        where: 'user_id = ? AND friend_id = ?',
+        whereArgs: [userId, friendId],
+      );
+      await _syncRemote(userId);
+      return;
+    }
+    await db.insert('friendships', {
+      'user_id': userId,
+      'friend_id': friendId,
+      'status': 'pending',
+      'created_at': DateTime.now().toIso8601String(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _syncRemote(userId);
+  }
+
+  Future<void> acceptFriendRequest(int userId, int requesterId) async {
+    final db = await _database.database;
     await db.transaction((txn) async {
-      await txn.insert(
+      final request = await txn.query(
         'friendships',
-        {
-          'user_id': userId,
-          'friend_id': friendId,
-          'created_at': now,
-        },
-        conflictAlgorithm: ConflictAlgorithm.ignore,
+        where: 'user_id = ? AND friend_id = ? AND status = ?',
+        whereArgs: [requesterId, userId, 'pending'],
+        limit: 1,
       );
-      await txn.insert(
+      if (request.isEmpty) return;
+      final row = request.first;
+      await txn.update(
         'friendships',
-        {
-          'user_id': friendId,
-          'friend_id': userId,
-          'created_at': now,
-        },
-        conflictAlgorithm: ConflictAlgorithm.ignore,
+        {'status': 'accepted'},
+        where: 'user_id = ? AND friend_id = ?',
+        whereArgs: [requesterId, userId],
       );
+      await txn.insert('friendships', {
+        'user_id': userId,
+        'friend_id': requesterId,
+        'remote_id': row['remote_id'],
+        'status': 'accepted',
+        'created_at': row['created_at'],
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
+    await _syncRemote(userId);
+  }
+
+  Future<void> declineFriendRequest(int userId, int requesterId) async {
+    final db = await _database.database;
+    await db.update(
+      'friendships',
+      {'status': 'removed'},
+      where: 'user_id = ? AND friend_id = ? AND status = ?',
+      whereArgs: [requesterId, userId, 'pending'],
+    );
+    await _syncRemote(userId);
   }
 
   Future<void> removeFriend(int userId, int friendId) async {
     final db = await _database.database;
-    await db.delete(
+    await db.update(
       'friendships',
-      where: '(user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)',
+      {'status': 'removed'},
+      where:
+          '(user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)',
       whereArgs: [userId, friendId, friendId, userId],
     );
+    await _syncRemote(userId);
   }
 
   Future<int> friendCount(int userId) async {
     final db = await _database.database;
     final result = await db.rawQuery(
-      'SELECT COUNT(*) AS total FROM friendships WHERE user_id = ?',
+      '''SELECT COUNT(*) AS total FROM friendships
+         WHERE user_id = ? AND status = 'accepted' ''',
       [userId],
     );
     return Sqflite.firstIntValue(result) ?? 0;
@@ -2135,6 +2751,304 @@ class FriendRepository {
     );
     return Sqflite.firstIntValue(result) ?? 0;
   }
+
+  Future<void> _syncRemote(int userId) async {
+    final client = _supabase;
+    if (client == null) return;
+    final db = await _database.database;
+    final current = await getProfile(userId);
+    final remoteId = current?.supabaseUserId;
+    if (remoteId == null) return;
+
+    try {
+      final legacyAccepted = await db.query(
+        'friendships',
+        where: 'user_id = ? AND status = ? AND remote_id IS NULL',
+        whereArgs: [userId, 'accepted'],
+      );
+      for (final relation in legacyAccepted) {
+        final friendId = relation['friend_id'] as int;
+        final friend = await getProfile(friendId);
+        if (friend?.supabaseUserId == null) continue;
+        await db.update(
+          'friendships',
+          {'status': 'pending'},
+          where:
+              '(user_id = ? AND friend_id = ?) OR '
+              '(user_id = ? AND friend_id = ?)',
+          whereArgs: [userId, friendId, friendId, userId],
+        );
+      }
+
+      final pending = await db.query(
+        'friendships',
+        where: 'user_id = ? AND status = ?',
+        whereArgs: [userId, 'pending'],
+      );
+      for (final relation in pending) {
+        final friend = await getProfile(relation['friend_id'] as int);
+        final friendRemoteId = friend?.supabaseUserId;
+        if (friendRemoteId == null) continue;
+        var relationId = relation['remote_id'] as String?;
+        if (relationId == null) {
+          final existing = await client
+              .from('friendships')
+              .select('id')
+              .eq('requester_id', remoteId)
+              .eq('recipient_id', friendRemoteId)
+              .maybeSingle();
+          if (existing != null) {
+            relationId = existing['id'] as String;
+          } else {
+            final created = await client
+                .from('friendships')
+                .insert({
+                  'requester_id': remoteId,
+                  'recipient_id': friendRemoteId,
+                  'status': 'pending',
+                })
+                .select('id')
+                .single();
+            relationId = created['id'] as String;
+          }
+          await db.update(
+            'friendships',
+            {'remote_id': relationId},
+            where: 'user_id = ? AND friend_id = ?',
+            whereArgs: [userId, relation['friend_id']],
+          );
+        }
+      }
+
+      final acceptedRequests = await db.query(
+        'friendships',
+        where:
+            'user_id != ? AND friend_id = ? '
+            'AND status = ? AND remote_id IS NOT NULL',
+        whereArgs: [userId, userId, 'accepted'],
+      );
+      for (final relation in acceptedRequests) {
+        await client
+            .from('friendships')
+            .update({'status': 'accepted'})
+            .eq('id', relation['remote_id'] as String)
+            .eq('recipient_id', remoteId)
+            .eq('status', 'pending');
+      }
+
+      final removed = await db.query(
+        'friendships',
+        where:
+            'status = ? AND remote_id IS NOT NULL '
+            'AND (user_id = ? OR friend_id = ?)',
+        whereArgs: ['removed', userId, userId],
+      );
+      final removedIds = removed
+          .map((row) => row['remote_id'] as String)
+          .toSet();
+      for (final id in removedIds) {
+        await client.from('friendships').delete().eq('id', id);
+      }
+
+      final outgoing = await client
+          .from('friendships')
+          .select()
+          .eq('requester_id', remoteId);
+      final incoming = await client
+          .from('friendships')
+          .select()
+          .eq('recipient_id', remoteId);
+      final remoteRows = <String, Map<String, dynamic>>{
+        for (final row in outgoing) row['id'] as String: row,
+        for (final row in incoming) row['id'] as String: row,
+      };
+      final localCloudRows = await db.query(
+        'friendships',
+        where:
+            'remote_id IS NOT NULL AND (user_id = ? OR friend_id = ?) '
+            'AND status IN (?, ?)',
+        whereArgs: [userId, userId, 'pending', 'accepted'],
+      );
+      final remoteIds = remoteRows.keys.toSet();
+      for (final relation in localCloudRows) {
+        final relationId = relation['remote_id'] as String;
+        if (!remoteIds.contains(relationId)) {
+          await db.update(
+            'friendships',
+            {'status': 'removed'},
+            where: 'remote_id = ?',
+            whereArgs: [relationId],
+          );
+        }
+      }
+
+      for (final row in remoteRows.values) {
+        final requester = row['requester_id'] as String;
+        final recipient = row['recipient_id'] as String;
+        final otherRemoteId = requester == remoteId ? recipient : requester;
+        final friend = await _findOrCreateRemoteProfile(otherRemoteId);
+        if (friend?.id == null) continue;
+        final fromId = requester == remoteId ? userId : friend!.id!;
+        final toId = requester == remoteId ? friend!.id! : userId;
+        if (row['status'] == 'accepted') {
+          await _insertLocalRelation(
+            db,
+            fromId,
+            toId,
+            row['id'] as String,
+            'accepted',
+            row['created_at'] as String,
+          );
+          await _insertLocalRelation(
+            db,
+            toId,
+            fromId,
+            row['id'] as String,
+            'accepted',
+            row['created_at'] as String,
+          );
+        } else {
+          await _insertLocalRelation(
+            db,
+            fromId,
+            toId,
+            row['id'] as String,
+            'pending',
+            row['created_at'] as String,
+          );
+        }
+      }
+    } on supabase.AuthRetryableFetchException {
+      return;
+    } on ClientException {
+      return;
+    }
+  }
+
+  Future<void> _insertLocalRelation(
+    Database db,
+    int fromId,
+    int toId,
+    String remoteId,
+    String status,
+    String createdAt,
+  ) async {
+    await db.insert('friendships', {
+      'user_id': fromId,
+      'friend_id': toId,
+      'remote_id': remoteId,
+      'status': status,
+      'created_at': createdAt,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<UserProfile?> _findOrCreateRemoteProfile(String remoteId) async {
+    final db = await _database.database;
+    final row = await _supabase!
+        .from('profiles')
+        .select()
+        .eq('id', remoteId)
+        .maybeSingle();
+    if (row == null) return null;
+    final local = await db.query(
+      'profiles',
+      where: 'supabase_user_id = ?',
+      whereArgs: [remoteId],
+      limit: 1,
+    );
+    if (local.isNotEmpty) {
+      return _updateCachedRemoteProfile(db, local.first, row);
+    }
+    return _cacheRemoteProfile(row);
+  }
+
+  Future<UserProfile> _cacheRemoteProfile(Map<String, dynamic> row) async {
+    final db = await _database.database;
+    final remoteId = row['id'] as String;
+    final local = await db.query(
+      'profiles',
+      where: 'supabase_user_id = ?',
+      whereArgs: [remoteId],
+      limit: 1,
+    );
+    if (local.isNotEmpty) {
+      return _updateCachedRemoteProfile(db, local.first, row);
+    }
+
+    final profile = UserProfile(
+      supabaseUserId: remoteId,
+      pseudo: row['pseudo'] as String,
+      passwordHash: '',
+      passwordSalt: '',
+      avatar: row['avatar'] as String?,
+      bio: row['bio'] as String? ?? '',
+      isPublic: row['is_public'] as bool? ?? true,
+      createdAt:
+          DateTime.tryParse(row['created_at'] as String? ?? '') ??
+          DateTime.now(),
+    );
+    int id;
+    try {
+      id = await db.insert('profiles', profile.toMap());
+    } on DatabaseException catch (error) {
+      if (!error.isUniqueConstraintError()) rethrow;
+      final matchingPseudo = await db.query(
+        'profiles',
+        where: 'pseudo = ? COLLATE NOCASE',
+        whereArgs: [profile.pseudo],
+        limit: 1,
+      );
+      if (matchingPseudo.isEmpty) rethrow;
+      id = matchingPseudo.first['id'] as int;
+      await db.update(
+        'profiles',
+        {'supabase_user_id': remoteId},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      final linked = await db.query(
+        'profiles',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      return _updateCachedRemoteProfile(db, linked.first, row);
+    }
+    return profile.copyWith(id: id);
+  }
+
+  Future<UserProfile> _updateCachedRemoteProfile(
+    Database db,
+    Map<String, Object?> localRow,
+    Map<String, dynamic> remoteRow,
+  ) async {
+    final existing = UserProfile.fromMap(localRow);
+    final updates = <String, Object?>{};
+    if (remoteRow.containsKey('pseudo')) {
+      updates['pseudo'] = remoteRow['pseudo'];
+    }
+    if (remoteRow.containsKey('avatar')) {
+      updates['avatar'] = remoteRow['avatar'];
+    }
+    if (remoteRow.containsKey('bio')) {
+      updates['bio'] = remoteRow['bio'] ?? '';
+    }
+    if (remoteRow.containsKey('is_public')) {
+      updates['is_public'] = remoteRow['is_public'] == true ? 1 : 0;
+    }
+    if (remoteRow.containsKey('created_at')) {
+      updates['created_at'] = remoteRow['created_at'];
+    }
+    if (updates.isNotEmpty && existing.id != null) {
+      await db.update(
+        'profiles',
+        updates,
+        where: 'id = ?',
+        whereArgs: [existing.id],
+      );
+    }
+    return UserProfile.fromMap({...localRow, ...updates});
+  }
 }
 ```
 
@@ -2147,13 +3061,15 @@ import '../database/app_database.dart';
 import '../models/shared_list.dart';
 import '../models/titre.dart';
 import '../models/user_profile.dart';
+import '../../services/supabase_sync_service.dart';
 import 'titre_repository.dart';
 
 class SharedListRepository {
-  SharedListRepository(this._database, this._titres);
+  SharedListRepository(this._database, this._titres, [this._syncService]);
 
   final AppDatabase _database;
   final TitreRepository _titres;
+  final SupabaseSyncService? _syncService;
 
   String get _selectBase => '''
     SELECT l.*, p.pseudo AS owner_pseudo, p.avatar AS owner_avatar,
@@ -2213,29 +3129,62 @@ class SharedListRepository {
       description: description.trim(),
       isPublic: isPublic,
       createdAt: DateTime.now(),
+      modifiedAt: DateTime.now(),
     );
     final id = await db.insert('shared_lists', list.toMap());
+    await _syncService?.syncUser(ownerId);
     return list.copyWith(id: id);
   }
 
   Future<void> update(SharedList list) async {
     if (list.id == null) return;
     final db = await _database.database;
+    final values = list.toMap()
+      ..remove('id')
+      ..['modified_at'] = DateTime.now().toUtc().toIso8601String();
     await db.update(
       'shared_lists',
-      list.toMap()..remove('id'),
+      values,
       where: 'id = ? AND owner_id = ?',
       whereArgs: [list.id, list.ownerId],
     );
+    await _syncService?.syncUser(list.ownerId);
   }
 
   Future<void> delete(int id, int ownerId) async {
     final db = await _database.database;
+    final lists = await db.query(
+      'shared_lists',
+      columns: ['remote_id'],
+      where: 'id = ? AND owner_id = ?',
+      whereArgs: [id, ownerId],
+      limit: 1,
+    );
+    if (lists.isEmpty) return;
+    final items = await db.query(
+      'shared_list_items',
+      columns: ['remote_id'],
+      where: 'list_id = ?',
+      whereArgs: [id],
+    );
+    for (final item in items) {
+      await _syncService?.recordTombstone(
+        entity: 'shared_list_items',
+        remoteId: item['remote_id'] as String?,
+        ownerLocalId: ownerId,
+      );
+    }
+    await _syncService?.recordTombstone(
+      entity: 'shared_lists',
+      remoteId: lists.first['remote_id'] as String?,
+      ownerLocalId: ownerId,
+    );
     await db.delete(
       'shared_lists',
       where: 'id = ? AND owner_id = ?',
       whereArgs: [id, ownerId],
     );
+    await _syncService?.syncUser(ownerId);
   }
 
   Future<SharedListDetail?> getDetail({
@@ -2243,10 +3192,9 @@ class SharedListRepository {
     required int viewerId,
   }) async {
     final db = await _database.database;
-    final rows = await db.rawQuery(
-      '$_selectBase WHERE l.id = ? LIMIT 1',
-      [listId],
-    );
+    final rows = await db.rawQuery('$_selectBase WHERE l.id = ? LIMIT 1', [
+      listId,
+    ]);
     if (rows.isEmpty) return null;
 
     final list = SharedList.fromMap(rows.first);
@@ -2274,25 +3222,44 @@ class SharedListRepository {
     );
   }
 
-  Future<void> addTitre({
-    required int listId,
-    required Titre titre,
-  }) async {
+  Future<void> addTitre({required int listId, required Titre titre}) async {
     final db = await _database.database;
+    final addedAt = DateTime.now().toUtc().toIso8601String();
     await db.insert('shared_list_items', {
       'list_id': listId,
       'data': jsonEncode(titre.toJson()),
-      'added_at': DateTime.now().toIso8601String(),
+      'added_at': addedAt,
+      'modified_at': addedAt,
     });
+    final lists = await db.query(
+      'shared_lists',
+      columns: ['owner_id'],
+      where: 'id = ?',
+      whereArgs: [listId],
+      limit: 1,
+    );
+    if (lists.isNotEmpty) {
+      await _syncService?.syncUser(lists.first['owner_id'] as int);
+    }
   }
 
   Future<void> removeItem(int itemId) async {
     final db = await _database.database;
-    await db.delete(
-      'shared_list_items',
-      where: 'id = ?',
-      whereArgs: [itemId],
+    final rows = await db.rawQuery(
+      '''SELECT i.remote_id, l.owner_id FROM shared_list_items i
+         INNER JOIN shared_lists l ON l.id = i.list_id
+         WHERE i.id = ? LIMIT 1''',
+      [itemId],
     );
+    if (rows.isEmpty) return;
+    final ownerId = rows.first['owner_id'] as int;
+    await _syncService?.recordTombstone(
+      entity: 'shared_list_items',
+      remoteId: rows.first['remote_id'] as String?,
+      ownerLocalId: ownerId,
+    );
+    await db.delete('shared_list_items', where: 'id = ?', whereArgs: [itemId]);
+    await _syncService?.syncUser(ownerId);
   }
 
   Future<int> importAll({
@@ -2319,11 +3286,13 @@ class SharedListRepository {
 import '../../core/text_utils.dart';
 import '../database/app_database.dart';
 import '../models/titre.dart';
+import '../../services/supabase_sync_service.dart';
 
 class TitreRepository {
-  TitreRepository(this._database);
+  TitreRepository(this._database, [this._syncService]);
 
   final AppDatabase _database;
+  final SupabaseSyncService? _syncService;
 
   Future<List<Titre>> getAll(int userId) async {
     final db = await _database.database;
@@ -2350,28 +3319,49 @@ class TitreRepository {
 
   Future<Titre> insert(Titre titre) async {
     final db = await _database.database;
-    final id = await db.insert('titres', titre.toMap());
+    final values = titre.toMap()
+      ..['modified_at'] = DateTime.now().toUtc().toIso8601String();
+    final id = await db.insert('titres', values);
+    await _syncService?.syncUser(titre.userId);
     return titre.copyWith(id: id);
   }
 
   Future<void> update(Titre titre) async {
     if (titre.id == null) return;
     final db = await _database.database;
+    final values = titre.toMap()
+      ..remove('id')
+      ..['modified_at'] = DateTime.now().toUtc().toIso8601String();
     await db.update(
       'titres',
-      titre.toMap()..remove('id'),
+      values,
       where: 'id = ? AND user_id = ?',
       whereArgs: [titre.id, titre.userId],
     );
+    await _syncService?.syncUser(titre.userId);
   }
 
   Future<void> delete(int id, int userId) async {
     final db = await _database.database;
+    final rows = await db.query(
+      'titres',
+      columns: ['remote_id'],
+      where: 'id = ? AND user_id = ?',
+      whereArgs: [id, userId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return;
+    await _syncService?.recordTombstone(
+      entity: 'titles',
+      remoteId: rows.first['remote_id'] as String?,
+      ownerLocalId: userId,
+    );
     await db.delete(
       'titres',
       where: 'id = ? AND user_id = ?',
       whereArgs: [id, userId],
     );
+    await _syncService?.syncUser(userId);
   }
 
   Future<bool> hasDuplicate({
@@ -2399,7 +3389,9 @@ class TitreRepository {
       where: 'user_id = ? AND annee = ?',
       whereArgs: [userId, annee],
     );
-    return rows.any((row) => normalizeText(row['nom'] as String? ?? '') == normalized);
+    return rows.any(
+      (row) => normalizeText(row['nom'] as String? ?? '') == normalized,
+    );
   }
 
   /// Importe un titre (liste partagée, liste d'un ami) dans la collection
@@ -2435,13 +3427,30 @@ class TitreRepository {
     );
 
     final db = await _database.database;
-    await db.insert('titres', imported.toMap());
+    final values = imported.toMap()
+      ..['modified_at'] = DateTime.now().toUtc().toIso8601String();
+    await db.insert('titres', values);
+    await _syncService?.syncUser(userId);
     return true;
   }
 
   Future<void> deleteAllForUser(int userId) async {
     final db = await _database.database;
+    final rows = await db.query(
+      'titres',
+      columns: ['remote_id'],
+      where: 'user_id = ?',
+      whereArgs: [userId],
+    );
+    for (final row in rows) {
+      await _syncService?.recordTombstone(
+        entity: 'titles',
+        remoteId: row['remote_id'] as String?,
+        ownerLocalId: userId,
+      );
+    }
     await db.delete('titres', where: 'user_id = ?', whereArgs: [userId]);
+    await _syncService?.syncUser(userId);
   }
 }
 ```
@@ -2456,8 +3465,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'app.dart';
+import 'core/supabase_config.dart';
 import 'providers/app_providers.dart';
 
 Future<void> main() async {
@@ -2469,11 +3480,16 @@ Future<void> main() async {
   }
 
   final preferences = await SharedPreferences.getInstance();
+  await Supabase.initialize(
+    url: SupabaseConfig.url,
+    publishableKey: SupabaseConfig.publishableKey,
+  );
 
   runApp(
     ProviderScope(
       overrides: [
         sharedPreferencesProvider.overrideWithValue(preferences),
+        supabaseClientProvider.overrideWithValue(Supabase.instance.client),
       ],
       child: const ShowFlixApp(),
     ),
@@ -2486,6 +3502,7 @@ Future<void> main() async {
 ```dart
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../data/database/app_database.dart';
 import '../data/models/user_profile.dart';
@@ -2494,6 +3511,7 @@ import '../data/repositories/friend_repository.dart';
 import '../data/repositories/shared_list_repository.dart';
 import '../data/repositories/titre_repository.dart';
 import '../services/image_storage_service.dart';
+import '../services/supabase_sync_service.dart';
 import '../services/tmdb_service.dart';
 
 /// Remplacé dans `main()` par l'instance réellement chargée.
@@ -2503,23 +3521,42 @@ final sharedPreferencesProvider = Provider<SharedPreferences>((ref) {
 
 final databaseProvider = Provider<AppDatabase>((ref) => AppDatabase.instance);
 
+final supabaseClientProvider = Provider<SupabaseClient?>((ref) => null);
+
+final supabaseSyncServiceProvider = Provider<SupabaseSyncService>((ref) {
+  return SupabaseSyncService(
+    ref.watch(databaseProvider),
+    ref.watch(supabaseClientProvider),
+  );
+});
+
 final authRepositoryProvider = Provider<AuthRepository>((ref) {
-  return AuthRepository(ref.watch(databaseProvider));
+  return AuthRepository(
+    ref.watch(databaseProvider),
+    ref.watch(supabaseClientProvider),
+  );
 });
 
 final titreRepositoryProvider = Provider<TitreRepository>((ref) {
-  return TitreRepository(ref.watch(databaseProvider));
+  return TitreRepository(
+    ref.watch(databaseProvider),
+    ref.watch(supabaseSyncServiceProvider),
+  );
 });
 
 final sharedListRepositoryProvider = Provider<SharedListRepository>((ref) {
   return SharedListRepository(
     ref.watch(databaseProvider),
     ref.watch(titreRepositoryProvider),
+    ref.watch(supabaseSyncServiceProvider),
   );
 });
 
 final friendRepositoryProvider = Provider<FriendRepository>((ref) {
-  return FriendRepository(ref.watch(databaseProvider));
+  return FriendRepository(
+    ref.watch(databaseProvider),
+    ref.watch(supabaseClientProvider),
+  );
 });
 
 final imageStorageProvider = Provider<ImageStorageService>((ref) {
@@ -2551,8 +3588,16 @@ final authProvider = NotifierProvider<AuthNotifier, UserProfile?>(
 
 /// Profil actuellement connecté (null tant qu'aucune connexion n'a eu lieu).
 class AuthNotifier extends Notifier<UserProfile?> {
+  bool _registrationInProgress = false;
+
   @override
   UserProfile? build() => null;
+
+  bool get registrationInProgress => _registrationInProgress;
+
+  void finishRegistrationFlow() {
+    _registrationInProgress = false;
+  }
 
   AuthRepository get _repository => ref.read(authRepositoryProvider);
 
@@ -2562,15 +3607,21 @@ class AuthNotifier extends Notifier<UserProfile?> {
     required bool rememberMe,
     required bool darkMode,
   }) async {
-    final profile = await _repository.register(
-      pseudo: pseudo,
-      password: password,
-      rememberMe: rememberMe,
-      darkMode: darkMode,
-    );
-    state = profile;
-    ref.invalidate(profilesProvider);
-    return profile;
+    _registrationInProgress = true;
+    try {
+      final profile = await _repository.register(
+        pseudo: pseudo,
+        password: password,
+        rememberMe: rememberMe,
+        darkMode: darkMode,
+      );
+      state = profile;
+      ref.invalidate(profilesProvider);
+      return profile;
+    } catch (_) {
+      _registrationInProgress = false;
+      rethrow;
+    }
   }
 
   Future<UserProfile> login({
@@ -2580,6 +3631,21 @@ class AuthNotifier extends Notifier<UserProfile?> {
   }) async {
     final authenticated = await _repository.login(
       profile: profile,
+      password: password,
+      rememberMe: rememberMe,
+    );
+    state = authenticated;
+    ref.invalidate(profilesProvider);
+    return authenticated;
+  }
+
+  Future<UserProfile> loginByPseudo({
+    required String pseudo,
+    required String password,
+    required bool rememberMe,
+  }) async {
+    final authenticated = await _repository.loginByPseudo(
+      pseudo: pseudo,
       password: password,
       rememberMe: rememberMe,
     );
@@ -2694,7 +3760,7 @@ class DashboardData {
     required this.watchedMinutes,
     required this.remainingMinutes,
     required this.genres,
-    required this.seriesInProgress,
+    required this.series,
     required this.recentlySeen,
   });
 
@@ -2705,7 +3771,7 @@ class DashboardData {
   final int watchedMinutes;
   final int remainingMinutes;
   final List<GenreStat> genres;
-  final List<Titre> seriesInProgress;
+  final List<Titre> series;
   final List<Titre> recentlySeen;
 }
 
@@ -2720,12 +3786,13 @@ DashboardData _buildDashboard(List<Titre> titles) {
   final rated = seen.where((titre) => titre.note != null).toList();
   final averageNote = rated.isEmpty
       ? null
-      : rated.fold<double>(0, (sum, titre) => sum + titre.note!) /
-          rated.length;
+      : rated.fold<double>(0, (sum, titre) => sum + titre.note!) / rated.length;
 
   final watchedMinutes = seen.fold<int>(0, (sum, titre) => sum + titre.duree);
-  final remainingMinutes =
-      toSee.fold<int>(0, (sum, titre) => sum + titre.duree);
+  final remainingMinutes = toSee.fold<int>(
+    0,
+    (sum, titre) => sum + titre.duree,
+  );
 
   final genreCounts = <String, int>{};
   for (final titre in titles) {
@@ -2733,7 +3800,10 @@ DashboardData _buildDashboard(List<Titre> titles) {
       genreCounts[genre] = (genreCounts[genre] ?? 0) + 1;
     }
   }
-  final genreTotal = genreCounts.values.fold<int>(0, (sum, count) => sum + count);
+  final genreTotal = genreCounts.values.fold<int>(
+    0,
+    (sum, count) => sum + count,
+  );
   final sortedGenres = genreCounts.entries.toList()
     ..sort((a, b) => b.value.compareTo(a.value));
   final genreStats = <GenreStat>[
@@ -2744,20 +3814,16 @@ DashboardData _buildDashboard(List<Titre> titles) {
         percentage: genreTotal == 0
             ? 0
             : sortedGenres[index].value / genreTotal * 100,
-        color: BrandColors.genreColors[
-            index % BrandColors.genreColors.length],
+        color: BrandColors.genreColors[index % BrandColors.genreColors.length],
       ),
   ];
 
-  final series = titles
-      .where((titre) => titre.isSerie && !titre.vu)
-      .toList()
+  final series = titles.where((titre) => titre.isSerie).toList()
     ..sort((a, b) => b.dateAjout.compareTo(a.dateAjout));
 
-  final recentlySeen = seen
-      .where((titre) => titre.dateVisionnage != null)
-      .toList()
-    ..sort((a, b) => b.dateVisionnage!.compareTo(a.dateVisionnage!));
+  final recentlySeen =
+      seen.where((titre) => titre.dateVisionnage != null).toList()
+        ..sort((a, b) => b.dateVisionnage!.compareTo(a.dateVisionnage!));
 
   return DashboardData(
     totalCount: titles.length,
@@ -2767,7 +3833,7 @@ DashboardData _buildDashboard(List<Titre> titles) {
     watchedMinutes: watchedMinutes,
     remainingMinutes: remainingMinutes,
     genres: genreStats,
-    seriesInProgress: series.take(4).toList(),
+    series: series.take(4).toList(),
     recentlySeen: recentlySeen.take(4).toList(),
   );
 }
@@ -2893,27 +3959,35 @@ final sharedWithMeProvider = FutureProvider<List<SharedList>>((ref) {
   return ref.read(sharedListRepositoryProvider).getSharedWithMe(user!.id!);
 });
 
-final sharedListDetailProvider =
-    FutureProvider.family<SharedListDetail?, int>((ref, listId) {
+final sharedListDetailProvider = FutureProvider.family<SharedListDetail?, int>((
+  ref,
+  listId,
+) {
   final user = ref.watch(authProvider);
   if (user?.id == null) return null;
-  return ref.read(sharedListRepositoryProvider).getDetail(
-        listId: listId,
-        viewerId: user!.id!,
-      );
-});
-
-final publicListsByOwnerProvider =
-    FutureProvider.family<List<SharedList>, int>((ref, ownerId) {
   return ref
       .read(sharedListRepositoryProvider)
-      .getPublicListsByOwner(ownerId);
+      .getDetail(listId: listId, viewerId: user!.id!);
 });
+
+final publicListsByOwnerProvider = FutureProvider.family<List<SharedList>, int>(
+  (ref, ownerId) {
+    return ref
+        .read(sharedListRepositoryProvider)
+        .getPublicListsByOwner(ownerId);
+  },
+);
 
 final friendsProvider = FutureProvider<List<UserProfile>>((ref) {
   final user = ref.watch(authProvider);
   if (user?.id == null) return const [];
   return ref.read(friendRepositoryProvider).getFriends(user!.id!);
+});
+
+final friendRequestsProvider = FutureProvider<List<UserProfile>>((ref) {
+  final user = ref.watch(authProvider);
+  if (user?.id == null) return const [];
+  return ref.read(friendRepositoryProvider).getFriendRequests(user!.id!);
 });
 
 final friendSuggestionsProvider = FutureProvider<List<UserProfile>>((ref) {
@@ -2922,14 +3996,27 @@ final friendSuggestionsProvider = FutureProvider<List<UserProfile>>((ref) {
   return ref.read(friendRepositoryProvider).getSuggestions(user!.id!);
 });
 
+final friendSearchResultsProvider =
+    FutureProvider.family<List<UserProfile>, String>((ref, query) {
+      final user = ref.watch(authProvider);
+      if (user?.id == null || query.trim().length < 2) {
+        return const [];
+      }
+      return ref
+          .read(friendRepositoryProvider)
+          .searchByPseudo(user!.id!, query);
+    });
+
 final friendsCountProvider = FutureProvider<int>((ref) {
   final user = ref.watch(authProvider);
   if (user?.id == null) return 0;
   return ref.read(friendRepositoryProvider).friendCount(user!.id!);
 });
 
-final friendSharedTitlesCountProvider =
-    FutureProvider.family<int, int>((ref, friendId) {
+final friendSharedTitlesCountProvider = FutureProvider.family<int, int>((
+  ref,
+  friendId,
+) {
   return ref.read(friendRepositoryProvider).sharedTitlesCount(friendId);
 });
 
@@ -2940,6 +4027,7 @@ class FriendProfileData {
     required this.titles,
     required this.sharedLists,
     required this.isFriend,
+    required this.friendshipStatus,
     required this.sharedTitlesCount,
   });
 
@@ -2947,11 +4035,14 @@ class FriendProfileData {
   final List<Titre> titles;
   final List<SharedList> sharedLists;
   final bool isFriend;
+  final String? friendshipStatus;
   final int sharedTitlesCount;
 }
 
-final friendProfileProvider =
-    FutureProvider.family<FriendProfileData?, int>((ref, friendId) async {
+final friendProfileProvider = FutureProvider.family<FriendProfileData?, int>((
+  ref,
+  friendId,
+) async {
   final current = ref.watch(authProvider);
   if (current?.id == null) return null;
 
@@ -2960,20 +4051,24 @@ final friendProfileProvider =
   if (profile == null) return null;
 
   final isFriend = await friendRepo.areFriends(current!.id!, friendId);
+  final friendshipStatus = await friendRepo.relationshipStatus(
+    current.id!,
+    friendId,
+  );
   final titles = profile.isPublic
       ? await ref.read(titreRepositoryProvider).getAll(friendId)
       : const <Titre>[];
   final lists = await ref
       .read(sharedListRepositoryProvider)
       .getPublicListsByOwner(friendId);
-  final sharedTitles =
-      await friendRepo.sharedTitlesCount(friendId);
+  final sharedTitles = await friendRepo.sharedTitlesCount(friendId);
 
   return FriendProfileData(
     profile: profile,
     titles: titles,
     sharedLists: lists,
     isFriend: isFriend,
+    friendshipStatus: friendshipStatus,
     sharedTitlesCount: sharedTitles,
   );
 });
@@ -2997,9 +4092,14 @@ final titresProvider = AsyncNotifierProvider<TitresNotifier, List<Titre>>(
 class TitresNotifier extends AsyncNotifier<List<Titre>> {
   @override
   Future<List<Titre>> build() async {
-    final user = ref.watch(authProvider);
-    if (user?.id == null) return const [];
-    return ref.read(titreRepositoryProvider).getAll(user!.id!);
+    final userId = ref.watch(authProvider)?.id;
+    if (userId == null) return const [];
+    if (ref.read(supabaseClientProvider) != null) {
+      await ref.read(friendRepositoryProvider).getFriends(userId);
+      await ref.read(supabaseSyncServiceProvider).syncUser(userId);
+    }
+    final repository = ref.read(titreRepositoryProvider);
+    return repository.getAll(userId);
   }
 
   Future<Titre> add(Titre titre) async {
@@ -3007,7 +4107,9 @@ class TitresNotifier extends AsyncNotifier<List<Titre>> {
     if (user?.id == null) {
       throw StateError('Aucun utilisateur connecté.');
     }
-    final created = await ref.read(titreRepositoryProvider).insert(
+    final created = await ref
+        .read(titreRepositoryProvider)
+        .insert(
           Titre(
             userId: user!.id!,
             nom: titre.nom,
@@ -3029,7 +4131,15 @@ class TitresNotifier extends AsyncNotifier<List<Titre>> {
             dateAjout: DateTime.now(),
           ),
         );
-    await _reload();
+    final currentTitles = state.value;
+    if (currentTitles == null) {
+      await _reload();
+    } else {
+      state = AsyncData(
+        [...currentTitles.where((item) => item.id != created.id), created]
+          ..sort((a, b) => b.dateAjout.compareTo(a.dateAjout)),
+      );
+    }
     return created;
   }
 
@@ -3046,11 +4156,7 @@ class TitresNotifier extends AsyncNotifier<List<Titre>> {
 
   Future<Titre> toggleSeen(Titre titre) async {
     final updated = titre.vu
-        ? titre.copyWith(
-            vu: false,
-            note: null,
-            dateVisionnage: null,
-          )
+        ? titre.copyWith(vu: false, note: null, dateVisionnage: null)
         : titre.copyWith(
             vu: true,
             dateVisionnage: titre.dateVisionnage ?? DateTime.now(),
@@ -3107,8 +4213,8 @@ class TitresNotifier extends AsyncNotifier<List<Titre>> {
 }
 
 enum TitreSort {
-  added('Ordre d’ajout'),
-  alpha('Alphabétique (A → Z)'),
+  added("Ordre d'ajout"),
+  alpha('Alphabétique (A–Z)'),
   rating('Meilleure note'),
   year('Année de sortie');
 
@@ -3163,12 +4269,35 @@ final titreQueryProvider = NotifierProvider<TitreQueryNotifier, TitreQuery>(
   TitreQueryNotifier.new,
 );
 
+/// Incrémenté après l'ajout d'un titre pour ramener la liste en haut.
+///
+/// La liste écoute ce signal afin d'afficher immédiatement la carte du titre
+/// qui vient d'être créé, même si l'utilisateur avait défilé ou laissé une
+/// recherche/un filtre actif.
+final listRevealProvider = NotifierProvider<ListRevealNotifier, int>(
+  ListRevealNotifier.new,
+);
+
+class ListRevealNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void reveal() => state++;
+}
+
 class TitreQueryNotifier extends Notifier<TitreQuery> {
   @override
   TitreQuery build() => const TitreQuery();
 
   void setSeen(bool seen) {
     state = state.copyWith(seen: seen);
+  }
+
+  /// Affiche l'onglet correspondant au titre qui vient d'être ajouté et
+  /// efface la recherche et les filtres de genre, afin que sa carte soit
+  /// réellement visible au retour sur la liste.
+  void reveal(bool seen) {
+    state = TitreQuery(seen: seen, sort: state.sort);
   }
 
   void setSearch(String value) {
@@ -3200,9 +4329,9 @@ class TitreQueryNotifier extends Notifier<TitreQuery> {
 
 final visibleTitresProvider = Provider<AsyncValue<List<Titre>>>((ref) {
   final query = ref.watch(titreQueryProvider);
-  return ref.watch(titresProvider).whenData(
-        (all) => applyTitreQuery(all, query),
-      );
+  return ref
+      .watch(titresProvider)
+      .whenData((all) => applyTitreQuery(all, query));
 });
 
 final allGenresProvider = Provider<List<String>>((ref) {
@@ -3229,18 +4358,11 @@ final toSeeCountProvider = Provider<int>((ref) {
 List<Titre> applyTitreQuery(List<Titre> all, TitreQuery query) {
   final filtered = all.where((titre) {
     if (titre.vu != query.seen) return false;
-    if (query.genres.isNotEmpty &&
-        !titre.genres.any(query.genres.contains)) {
+    if (query.genres.isNotEmpty && !titre.genres.any(query.genres.contains)) {
       return false;
     }
     if (query.search.trim().isNotEmpty) {
-      final haystack = [
-        titre.nom,
-        titre.realisateur,
-        titre.acteurs,
-        titre.plateforme,
-        ...titre.genres,
-      ].join(' ');
+      final haystack = [titre.nom, ...titre.genres].join(' ');
       if (!matchesQuery(haystack, query.search)) return false;
     }
     return true;
@@ -3260,6 +4382,7 @@ List<Titre> applyTitreQuery(List<Titre> all, TitreQuery query) {
         final noteA = a.note ?? -1;
         final noteB = b.note ?? -1;
         if (noteA != noteB) return noteB.compareTo(noteA);
+        if (a.annee != b.annee) return b.annee.compareTo(a.annee);
         return normalizeText(a.nom).compareTo(normalizeText(b.nom));
       });
       break;
@@ -3286,19 +4409,17 @@ import 'package:google_fonts/google_fonts.dart';
 import '../../core/app_palette.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/auth_provider.dart';
-import '../../widgets/app_buttons.dart';
 import '../../widgets/app_snackbar.dart';
 import '../../widgets/avatar_view.dart';
 import '../../widgets/showflix_logo.dart';
 
-const _presetAvatars = <String>[
-  'assets/avatars/avatar_1.png',
-  'assets/avatars/avatar_2.png',
-  'assets/avatars/avatar_3.png',
-  'assets/avatars/avatar_4.png',
-  'assets/avatars/avatar_5.png',
-  'assets/avatars/avatar_6.png',
-  'assets/avatars/cat.png',
+const _presetAvatars = <({String asset, String label})>[
+  (asset: 'assets/avatars/avatar_4.png', label: 'Avatar Néon Violet'),
+  (asset: 'assets/avatars/avatar_5.png', label: 'Avatar Musique & Ciné'),
+  (asset: 'assets/avatars/cat.png', label: 'Avatar Chat Cinéphile'),
+  (asset: 'assets/avatars/avatar_3.png', label: 'Avatar Astronaute'),
+  (asset: 'assets/avatars/avatar_1.png', label: 'Avatar Réalisateur'),
+  (asset: 'assets/avatars/avatar_6.png', label: 'Avatar Robot Popcorn'),
 ];
 
 class AvatarPickerScreen extends ConsumerStatefulWidget {
@@ -3312,6 +4433,7 @@ class AvatarPickerScreen extends ConsumerStatefulWidget {
 
 class _AvatarPickerScreenState extends ConsumerState<AvatarPickerScreen> {
   String? _selected;
+  String? _hoveredAvatar;
   bool _saving = false;
   bool _initialized = false;
 
@@ -3321,7 +4443,7 @@ class _AvatarPickerScreenState extends ConsumerState<AvatarPickerScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!_initialized) {
-      _selected = ref.read(authProvider)?.avatar;
+      _selected = ref.read(authProvider)?.avatar ?? _presetAvatars.first.asset;
       _initialized = true;
     }
   }
@@ -3331,8 +4453,11 @@ class _AvatarPickerScreenState extends ConsumerState<AvatarPickerScreen> {
       final path = await ref
           .read(imageStorageProvider)
           .pickImage(folder: 'avatars');
-      if (path == null) return;
-      setState(() => _selected = path);
+      if (path == null || !mounted) return;
+      setState(() {
+        _selected = path;
+        _hoveredAvatar = null;
+      });
     } catch (_) {
       if (!mounted) return;
       AppSnackBar.show(
@@ -3348,9 +4473,9 @@ class _AvatarPickerScreenState extends ConsumerState<AvatarPickerScreen> {
     setState(() => _saving = true);
     try {
       if (!skip) {
-        await ref.read(authProvider.notifier).updateCurrentProfile(
-              avatar: _selected,
-            );
+        await ref
+            .read(authProvider.notifier)
+            .updateCurrentProfile(avatar: _selected);
       }
       if (!mounted) return;
       if (_isSignup) {
@@ -3369,160 +4494,450 @@ class _AvatarPickerScreenState extends ConsumerState<AvatarPickerScreen> {
     }
   }
 
+  Future<void> _backToRegistration() async {
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      await ref
+          .read(authProvider.notifier)
+          .updateCurrentProfile(avatar: _selected);
+      if (!mounted) return;
+      context.go('/register?returnFromAvatar=true');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      AppSnackBar.show(
+        context,
+        'Impossible d’enregistrer l’avatar.',
+        error: true,
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final user = ref.watch(authProvider);
     final previewText = user?.pseudo ?? '?';
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-              child: Row(
-                children: [
-                  if (_isSignup)
-                    const ShowFlixLogo(fontSize: 24)
-                  else
-                    SurfaceIconButton(
-                      icon: Icons.arrow_back_rounded,
-                      onPressed: () => context.pop(),
-                    ),
-                  const Spacer(),
-                  TextButton(
-                    onPressed: _saving ? null : () => _save(skip: true),
-                    child: Text(_isSignup ? 'Passer' : 'Annuler'),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(24, 14, 24, 28),
-                children: [
-                  Text(
-                    'Choisissez votre avatar',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.anton(
-                      fontSize: 31,
-                      height: 1.08,
-                      color: palette.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Sélectionnez une photo de profil avant d’accéder à votre liste.',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.oswald(
-                      fontSize: 13.5,
-                      height: 1.45,
-                      color: palette.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 22),
-                  Center(
-                    child: Stack(
-                      clipBehavior: Clip.none,
+      backgroundColor: palette.background,
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 448),
+          child: SafeArea(
+            child: Column(
+              children: [
+                _buildHeader(context, palette),
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 48),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        SelectedAvatarRing(
-                          size: 138,
-                          radius: 24,
-                          padding: 3,
-                          child: AvatarView(
-                            avatar: _selected,
-                            fallbackText: previewText,
-                            size: 132,
-                            radius: 22,
+                        Column(
+                          children: [
+                            Text(
+                              'Choisissez votre avatar',
+                              textAlign: TextAlign.center,
+                              style: GoogleFonts.anton(
+                                fontSize: 28,
+                                height: 36 / 28,
+                                color: palette.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Sélectionnez une photo de profil avant d’accéder à votre liste.',
+                              textAlign: TextAlign.center,
+                              style: GoogleFonts.oswald(
+                                fontSize: 14,
+                                height: 20 / 14,
+                                color: palette.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        Column(
+                          children: [
+                            _buildPreview(palette, previewText),
+                            const SizedBox(height: 12),
+                            _buildImportButton(context, palette),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        Semantics(
+                          container: true,
+                          label: 'Galerie d’avatars',
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text(
+                                'Avatars Ciné & Séries',
+                                style: GoogleFonts.oswald(
+                                  fontSize: 12,
+                                  height: 16 / 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: isDark
+                                      ? palette.secondary
+                                      : palette.primary,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              GridView.builder(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                itemCount: _presetAvatars.length,
+                                gridDelegate:
+                                    const SliverGridDelegateWithFixedCrossAxisCount(
+                                      crossAxisCount: 3,
+                                      crossAxisSpacing: 12,
+                                      mainAxisSpacing: 12,
+                                    ),
+                                itemBuilder: (context, index) {
+                                  final avatar = _presetAvatars[index];
+                                  return _buildAvatarOption(
+                                    avatar,
+                                    palette,
+                                    previewText,
+                                  );
+                                },
+                              ),
+                            ],
                           ),
                         ),
-                        Positioned(
-                          right: 2,
-                          bottom: 2,
-                          child: Container(
-                            width: 28,
-                            height: 28,
-                            decoration: const BoxDecoration(
-                              color: BrandColors.pink,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.check_rounded,
-                              size: 18,
-                              color: Colors.white,
+                        const SizedBox(height: 8),
+                        Center(
+                          child: SizedBox(
+                            height: 48,
+                            child: ElevatedButton(
+                              onPressed: _saving ? null : () => _save(),
+                              style: ButtonStyle(
+                                minimumSize: const WidgetStatePropertyAll(
+                                  Size(0, 48),
+                                ),
+                                padding: const WidgetStatePropertyAll(
+                                  EdgeInsets.symmetric(horizontal: 24),
+                                ),
+                                elevation: const WidgetStatePropertyAll(0),
+                                shape: const WidgetStatePropertyAll(
+                                  RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.all(
+                                      Radius.circular(3),
+                                    ),
+                                  ),
+                                ),
+                                backgroundColor:
+                                    WidgetStateProperty.resolveWith((states) {
+                                      final active =
+                                          states.contains(
+                                            WidgetState.pressed,
+                                          ) ||
+                                          states.contains(WidgetState.hovered);
+                                      if (active) {
+                                        return isDark
+                                            ? palette.primary
+                                            : palette.primaryContainer;
+                                      }
+                                      return isDark
+                                          ? palette.primaryContainer
+                                          : palette.primary;
+                                    }),
+                                foregroundColor:
+                                    WidgetStateProperty.resolveWith((states) {
+                                      final active =
+                                          states.contains(
+                                            WidgetState.pressed,
+                                          ) ||
+                                          states.contains(WidgetState.hovered);
+                                      if (active) {
+                                        return isDark
+                                            ? palette.onPrimary
+                                            : palette.onPrimaryContainer;
+                                      }
+                                      return isDark
+                                          ? palette.onPrimaryContainer
+                                          : palette.onPrimary;
+                                    }),
+                                textStyle: WidgetStatePropertyAll(
+                                  GoogleFonts.oswald(
+                                    fontSize: 16,
+                                    height: 20 / 16,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              child: _saving
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            _isSignup
+                                                ? 'Accéder à ma liste'
+                                                : 'Enregistrer l’avatar',
+                                          ),
+                                          const SizedBox(width: 8),
+                                          const Icon(
+                                            Icons.arrow_forward,
+                                            size: 16,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                             ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  Center(
-                    child: OutlinedButton.icon(
-                      onPressed: _saving ? null : _importPhoto,
-                      icon: const Icon(Icons.photo_camera_outlined, size: 17),
-                      label: const Text('Importer une photo'),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(0, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                      ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(BuildContext context, AppPalette palette) {
+    final backLabel = _isSignup ? 'Retour à l’inscription' : 'Retour';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+      child: Row(
+        children: [
+          Semantics(
+            button: true,
+            label: backLabel,
+            child: Tooltip(
+              message: backLabel,
+              child: Material(
+                color: palette.surfaceLow,
+                shape: CircleBorder(
+                  side: BorderSide(color: palette.outlineVariant),
+                ),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: _saving
+                      ? null
+                      : () {
+                          if (_isSignup) {
+                            _backToRegistration();
+                          } else {
+                            context.pop();
+                          }
+                        },
+                  child: SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: Icon(
+                      Icons.arrow_back,
+                      size: 18,
+                      color: palette.onSurface,
                     ),
                   ),
-                  const SizedBox(height: 26),
-                  Text(
-                    'Avatars Ciné & Séries',
-                    style: GoogleFonts.oswald(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.2,
-                      color: palette.secondary,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          const ShowFlixLogo(fontSize: 24),
+          const Spacer(),
+          TextButton(
+            onPressed: _saving ? null : () => _save(skip: true),
+            style: ButtonStyle(
+              foregroundColor: WidgetStateProperty.resolveWith(
+                (states) =>
+                    states.contains(WidgetState.hovered) ||
+                        states.contains(WidgetState.pressed)
+                    ? palette.onSurface
+                    : palette.onSurfaceVariant,
+              ),
+              padding: const WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 4),
+              ),
+              minimumSize: const WidgetStatePropertyAll(Size(0, 44)),
+              textStyle: WidgetStatePropertyAll(
+                GoogleFonts.oswald(
+                  fontSize: 14,
+                  height: 18 / 14,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            child: Text(_isSignup ? 'Passer' : 'Annuler'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPreview(AppPalette palette, String fallbackText) {
+    String? selectedLabel;
+    for (final avatar in _presetAvatars) {
+      if (avatar.asset == _selected) {
+        selectedLabel = avatar.label;
+        break;
+      }
+    }
+
+    return Semantics(
+      image: true,
+      label: selectedLabel ?? 'Photo de profil sélectionnée',
+      child: SizedBox(
+        width: 112,
+        height: 112,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: palette.surfaceLow,
+                border: Border.all(color: palette.primary, width: 2),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: AvatarView(
+                key: const ValueKey('selected-avatar-preview'),
+                avatar: _selected,
+                fallbackText: fallbackText,
+                size: 108,
+                radius: 10,
+              ),
+            ),
+            Positioned(
+              right: -8,
+              bottom: -8,
+              child: Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: palette.secondary,
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: palette.shadow,
+                      blurRadius: 8,
+                      offset: const Offset(0, 3),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final itemWidth =
-                          (constraints.maxWidth - 24) / 3;
-                      return Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: [
-                          for (final avatar in _presetAvatars)
-                            GestureDetector(
-                              onTap: _saving
-                                  ? null
-                                  : () => setState(() => _selected = avatar),
-                              child: SelectedAvatarRing(
-                                selected: _selected == avatar,
-                                size: itemWidth,
-                                radius: 16,
-                                padding: 3,
-                                child: AvatarView(
-                                  avatar: avatar,
-                                  fallbackText: previewText,
-                                  size: itemWidth,
-                                  radius: 14,
-                                ),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
-                  ),
-                  const SizedBox(height: 28),
-                  PrimaryActionButton(
-                    label: _isSignup
-                        ? 'Accéder à ma liste'
-                        : 'Enregistrer l’avatar',
-                    icon: Icons.arrow_forward_rounded,
-                    loading: _saving,
-                    onPressed: () => _save(),
-                  ),
-                ],
+                  ],
+                ),
+                alignment: Alignment.center,
+                child: Icon(Icons.check, size: 18, color: palette.onSecondary),
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildImportButton(BuildContext context, AppPalette palette) {
+    return Material(
+      color: palette.surfaceLow,
+      borderRadius: BorderRadius.circular(3),
+      child: InkWell(
+        onTap: _saving ? null : _importPhoto,
+        borderRadius: BorderRadius.circular(3),
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 40),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          decoration: BoxDecoration(
+            border: Border.all(color: palette.outlineVariant),
+            borderRadius: BorderRadius.circular(3),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.add_a_photo_outlined,
+                size: 18,
+                color: palette.primary,
+              ),
+              const SizedBox(width: 4),
+              Text(
+                'Importer une photo',
+                style: GoogleFonts.oswald(
+                  fontSize: 12,
+                  height: 16 / 12,
+                  fontWeight: FontWeight.w600,
+                  color: palette.onSurface,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAvatarOption(
+    ({String asset, String label}) avatar,
+    AppPalette palette,
+    String fallbackText,
+  ) {
+    final selected = _selected == avatar.asset;
+    final hovered = _hoveredAvatar == avatar.asset;
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: avatar.label,
+      child: Tooltip(
+        message: avatar.label,
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(14),
+          child: InkWell(
+            onTap: _saving
+                ? null
+                : () => setState(() {
+                    _selected = avatar.asset;
+                    _hoveredAvatar = null;
+                  }),
+            onHover: (value) =>
+                setState(() => _hoveredAvatar = value ? avatar.asset : null),
+            borderRadius: BorderRadius.circular(14),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.easeOut,
+              padding: EdgeInsets.all(selected ? 2 : 1),
+              decoration: BoxDecoration(
+                border: Border.all(
+                  color: selected || hovered
+                      ? palette.primary
+                      : palette.outlineVariant,
+                  width: selected ? 2 : 1,
+                ),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(11),
+                child: LayoutBuilder(
+                  builder: (context, constraints) => ExcludeSemantics(
+                    child: AvatarView(
+                      avatar: avatar.asset,
+                      fallbackText: fallbackText,
+                      size: constraints.maxWidth,
+                      radius: 11,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -3533,6 +4948,8 @@ class _AvatarPickerScreenState extends ConsumerState<AvatarPickerScreen> {
 ## `lib/screens/auth/login_screen.dart`
 
 ```dart
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -3558,24 +4975,33 @@ class LoginScreen extends ConsumerStatefulWidget {
 }
 
 class _LoginScreenState extends ConsumerState<LoginScreen> {
+  static const _minimumTransitionDuration = Duration(milliseconds: 650);
+
   final _passwordController = TextEditingController();
+  final _remotePseudoController = TextEditingController();
   final _passwordFocus = FocusNode();
 
   UserProfile? _selected;
+  bool _remoteLoginMode = false;
   bool _rememberMe = false;
   bool _obscure = true;
   bool _submitting = false;
-  bool _autoSelected = false;
   String? _error;
 
   @override
   void dispose() {
     _passwordController.dispose();
+    _remotePseudoController.dispose();
     _passwordFocus.dispose();
     super.dispose();
   }
 
   Future<void> _selectProfile(UserProfile profile) async {
+    if (profile.rememberMe) {
+      await _loginRemembered(profile);
+      return;
+    }
+
     setState(() {
       _error = null;
       _passwordController.clear();
@@ -3588,9 +5014,51 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     });
   }
 
+  Future<void> _loginRemembered(UserProfile profile) async {
+    if (_submitting) return;
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _selected = profile;
+      _passwordController.clear();
+      _submitting = true;
+      _error = null;
+    });
+
+    final transitionStartedAt = DateTime.now();
+    try {
+      _showLoginTransition(profile);
+      final authenticated = await ref
+          .read(authProvider.notifier)
+          .loginRemembered(profile);
+      await ref.read(settingsProvider.notifier).applyFromProfile(authenticated);
+      await _waitForTransition(transitionStartedAt);
+      if (!mounted) return;
+      context.go('/accueil');
+    } on AuthException catch (error) {
+      if (!mounted) return;
+      context.pop();
+      setState(() {
+        _submitting = false;
+        _error = error.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      context.pop();
+      setState(() {
+        _submitting = false;
+        _error = 'Connexion impossible. Réessayez.';
+      });
+    }
+  }
+
   Future<void> _submitPassword() async {
     final profile = _selected;
-    if (profile == null) return;
+    final remotePseudo = _remotePseudoController.text.trim();
+    if ((!_remoteLoginMode && profile == null) ||
+        (_remoteLoginMode && remotePseudo.isEmpty)) {
+      setState(() => _error = 'Saisissez votre pseudonyme.');
+      return;
+    }
     final password = _passwordController.text;
     if (password.isEmpty) {
       setState(() => _error = 'Saisissez votre mot de passe.');
@@ -3602,23 +5070,46 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       _submitting = true;
       _error = null;
     });
+    final transitionStartedAt = DateTime.now();
     try {
-      final authenticated = await ref.read(authProvider.notifier).login(
-            profile: profile,
-            password: password,
-            rememberMe: _rememberMe,
+      final transitionProfile =
+          profile ??
+          UserProfile(
+            pseudo: remotePseudo,
+            passwordHash: '',
+            passwordSalt: '',
+            createdAt: DateTime.now(),
           );
+      _showLoginTransition(transitionProfile);
+      final authenticated = _remoteLoginMode
+          ? await ref
+                .read(authProvider.notifier)
+                .loginByPseudo(
+                  pseudo: remotePseudo,
+                  password: password,
+                  rememberMe: _rememberMe,
+                )
+          : await ref
+                .read(authProvider.notifier)
+                .login(
+                  profile: profile!,
+                  password: password,
+                  rememberMe: _rememberMe,
+                );
       await ref.read(settingsProvider.notifier).applyFromProfile(authenticated);
+      await _waitForTransition(transitionStartedAt);
       if (!mounted) return;
       context.go('/accueil');
     } on AuthException catch (error) {
       if (!mounted) return;
+      context.pop();
       setState(() {
         _submitting = false;
         _error = error.message;
       });
     } catch (_) {
       if (!mounted) return;
+      context.pop();
       setState(() {
         _submitting = false;
         _error = 'Connexion impossible. Réessayez.';
@@ -3626,12 +5117,37 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     }
   }
 
+  void _showLoginTransition(UserProfile profile) {
+    unawaited(context.push<void>('/connexion', extra: profile));
+  }
+
+  Future<void> _waitForTransition(DateTime startedAt) async {
+    final remaining =
+        _minimumTransitionDuration - DateTime.now().difference(startedAt);
+    if (remaining > Duration.zero) {
+      await Future<void>.delayed(remaining);
+    }
+  }
+
   void _backToProfiles() {
     setState(() {
       _selected = null;
+      _remoteLoginMode = false;
       _passwordController.clear();
+      _remotePseudoController.clear();
       _error = null;
       _submitting = false;
+    });
+  }
+
+  void _startRemoteLogin() {
+    setState(() {
+      _selected = null;
+      _remoteLoginMode = true;
+      _passwordController.clear();
+      _remotePseudoController.clear();
+      _rememberMe = false;
+      _error = null;
     });
   }
 
@@ -3639,62 +5155,76 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final profilesAsync = ref.watch(profilesProvider);
+    final viewportHeight = MediaQuery.sizeOf(context).height;
 
     return Scaffold(
-      body: Stack(
-        children: [
-          const Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: AuthHero(asset: 'assets/images/hero_login.jpg'),
-          ),
-          SafeArea(
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 10, 16, 0),
-                  child: Row(
-                    children: [
-                      const ShowFlixLogo(fontSize: 27),
-                      const Spacer(),
-                      TextButton(
-                        onPressed: _submitting
-                            ? null
-                            : () => context.go('/register'),
-                        child: const Text('S’inscrire'),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.only(top: 232),
-                    keyboardDismissBehavior:
-                        ScrollViewKeyboardDismissBehavior.onDrag,
-                    children: [
-                      Container(
-                        decoration: BoxDecoration(
-                          color: palette.background,
-                          borderRadius: const BorderRadius.vertical(
-                            top: Radius.circular(28),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 448),
+          child: Stack(
+            children: [
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: _LoginHero(height: viewportHeight * .66),
+              ),
+              SafeArea(
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 10, 16, 0),
+                      child: Row(
+                        children: [
+                          const ShowFlixLogo(fontSize: 27),
+                          const Spacer(),
+                          TextButton(
+                            onPressed: _submitting
+                                ? null
+                                : () => context.go('/register'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: palette.onSurface,
+                              textStyle: GoogleFonts.oswald(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            child: const Text('S’inscrire'),
                           ),
-                        ),
-                        padding: const EdgeInsets.fromLTRB(24, 26, 24, 28),
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 220),
-                          child: _selected == null
-                              ? _buildProfilePicker(profilesAsync)
-                              : _buildPasswordStep(_selected!),
-                        ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                    Expanded(
+                      child: ListView(
+                        padding: EdgeInsets.only(top: viewportHeight * .52),
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        children: [
+                          Container(
+                            decoration: BoxDecoration(
+                              color: palette.background,
+                            ),
+                            padding: const EdgeInsets.fromLTRB(16, 10, 16, 18),
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 120),
+                              switchInCurve: Curves.easeOut,
+                              switchOutCurve: Curves.easeOut,
+                              child: _selected == null
+                                  ? _remoteLoginMode
+                                        ? _buildRemoteLogin()
+                                        : _buildProfilePicker(profilesAsync)
+                                  : _buildPasswordStep(_selected!),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -3708,23 +5238,23 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         Text(
           'Bon retour',
           style: GoogleFonts.anton(
-            fontSize: 34,
+            fontSize: 22,
             height: 1.05,
             color: palette.onSurface,
           ),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 2),
         Text(
           'Connectez-vous pour retrouver vos films et séries.',
           style: GoogleFonts.oswald(
-            fontSize: 14.5,
-            height: 1.45,
+            fontSize: 14,
+            height: 1.25,
             color: palette.onSurfaceVariant,
           ),
         ),
-        const SizedBox(height: 24),
+        const SizedBox(height: 10),
         const AuthDividerLabel('Connectez-vous à votre compte'),
-        const SizedBox(height: 22),
+        const SizedBox(height: 8),
         profilesAsync.when(
           loading: () => const Center(
             child: Padding(
@@ -3734,32 +5264,32 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           ),
           error: (_, __) => _profilesError(),
           data: (profiles) {
-            final remembered =
-                profiles.where((profile) => profile.rememberMe).toList();
-            if (!_autoSelected && remembered.length == 1) {
-              _autoSelected = true;
-              final profile = remembered.first;
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (!mounted || _selected != null) return;
-                setState(() {
-                  _selected = profile;
-                  _rememberMe = true;
-                });
-                _passwordFocus.requestFocus();
-              });
-            }
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (profiles.isEmpty)
                   _noProfileCard()
                 else
-                  ProfileChoiceGrid(
-                    profiles: profiles,
-                    onSelect: _selectProfile,
-                    onNew: () => context.go('/register'),
+                  IgnorePointer(
+                    ignoring: _submitting,
+                    child: ProfileChoiceGrid(
+                      profiles: profiles,
+                      onSelect: _selectProfile,
+                      onNew: () => context.go('/register'),
+                    ),
                   ),
-                const SizedBox(height: 26),
+                if (profiles.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Center(
+                    child: TextButton(
+                      onPressed: _startRemoteLogin,
+                      child: const Text(
+                        'Se connecter avec un compte d’un autre appareil',
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
                 Center(
                   child: Wrap(
                     alignment: WrapAlignment.center,
@@ -3774,27 +5304,21 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                       ),
                       TextButton(
                         onPressed: () => context.go('/register'),
-                        child: const Text('Créer un compte'),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-                Center(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.lock_outline_rounded,
-                        size: 12,
-                        color: palette.outline,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        'Vos données restent sur cet appareil',
-                        style: GoogleFonts.oswald(
-                          fontSize: 11,
-                          color: palette.outline,
+                        style: TextButton.styleFrom(
+                          foregroundColor: palette.onSurface,
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          minimumSize: const Size(0, 24),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          textStyle: GoogleFonts.oswald(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        child: const Text(
+                          'Créer un compte',
+                          style: TextStyle(
+                            decoration: TextDecoration.underline,
+                          ),
                         ),
                       ),
                     ],
@@ -3856,8 +5380,94 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               height: 46,
             ),
           ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: _startRemoteLogin,
+            child: const Text('J’ai déjà un compte sur un autre appareil'),
+          ),
         ],
       ),
+    );
+  }
+
+  Widget _buildRemoteLogin() {
+    final palette = AppPalette.of(context);
+    return Column(
+      key: const ValueKey('remote-login'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextButton.icon(
+          onPressed: _submitting ? null : _backToProfiles,
+          icon: const Icon(Icons.arrow_back_rounded, size: 16),
+          label: const Text('Retour aux profils de cet appareil'),
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 0, vertical: 4),
+            foregroundColor: palette.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'Connexion multi-appareils',
+          style: GoogleFonts.anton(fontSize: 22, color: palette.onSurface),
+        ),
+        const SizedBox(height: 12),
+        AppTextField(
+          controller: _remotePseudoController,
+          label: 'Pseudonyme',
+          hint: 'Votre pseudonyme',
+          keyboardType: TextInputType.name,
+          textInputAction: TextInputAction.next,
+          onChanged: (_) {
+            if (_error != null) setState(() => _error = null);
+          },
+        ),
+        const SizedBox(height: 16),
+        AppTextField(
+          controller: _passwordController,
+          label: 'Mot de passe',
+          hint: 'Votre mot de passe',
+          obscureText: _obscure,
+          textInputAction: TextInputAction.done,
+          onFieldSubmitted: (_) => _submitPassword(),
+          prefixIcon: Icons.lock_outline_rounded,
+          suffix: IconButton(
+            onPressed: () => setState(() => _obscure = !_obscure),
+            icon: Icon(
+              _obscure
+                  ? Icons.visibility_outlined
+                  : Icons.visibility_off_outlined,
+              size: 20,
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        RememberMeTile(
+          value: _rememberMe,
+          onChanged: _submitting
+              ? (_) {}
+              : (value) => setState(() => _rememberMe = value),
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 12),
+          Text(_error!, style: GoogleFonts.oswald(color: palette.error)),
+        ],
+        const SizedBox(height: 20),
+        PrimaryActionButton(
+          label: 'Se connecter',
+          loading: _submitting,
+          onPressed: _submitPassword,
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'Cette première connexion nécessite Internet. Ensuite, vos données '
+          'en cache resteront accessibles hors ligne.',
+          textAlign: TextAlign.center,
+          style: GoogleFonts.oswald(
+            fontSize: 11,
+            color: palette.onSurfaceVariant,
+          ),
+        ),
+      ],
     );
   }
 
@@ -3994,12 +5604,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         const SizedBox(height: 14),
         Center(
           child: Text(
-            'Connexion 100 % locale · aucun mot de passe envoyé en ligne',
+            'Votre profil local reste accessible hors ligne sur cet appareil.',
             textAlign: TextAlign.center,
-            style: GoogleFonts.oswald(
-              fontSize: 10.5,
-              color: palette.outline,
-            ),
+            style: GoogleFonts.oswald(fontSize: 10.5, color: palette.outline),
           ),
         ),
       ],
@@ -4023,10 +5630,10 @@ class ProfileChoiceGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final itemWidth = ((constraints.maxWidth - 28) / 3).clamp(78.0, 104.0);
+        final itemWidth = ((constraints.maxWidth - 24) / 3).clamp(78.0, 104.0);
         return Wrap(
-          spacing: 14,
-          runSpacing: 18,
+          spacing: 12,
+          runSpacing: 12,
           children: [
             for (final profile in profiles)
               ProfileChoiceTile(
@@ -4034,13 +5641,61 @@ class ProfileChoiceGrid extends StatelessWidget {
                 width: itemWidth,
                 onTap: () => onSelect(profile),
               ),
-            ProfileChoiceTile(
-              width: itemWidth,
-              onTap: onNew,
-            ),
+            ProfileChoiceTile(width: itemWidth, onTap: onNew),
           ],
         );
       },
+    );
+  }
+}
+
+class _LoginHero extends StatelessWidget {
+  const _LoginHero({required this.height});
+
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final topOpacity = isDark ? .4 : .65;
+    final middleOpacity = isDark ? .75 : .85;
+    return SizedBox(
+      height: height,
+      width: double.infinity,
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Transform.scale(
+              scale: 1.05,
+              alignment: Alignment.topCenter,
+              child: Image.asset(
+                'assets/images/hero_login.jpg',
+                fit: BoxFit.cover,
+                alignment: Alignment.topCenter,
+                errorBuilder: (_, __, ___) => const DecoratedBox(
+                  decoration: BoxDecoration(gradient: BrandColors.gradient),
+                ),
+              ),
+            ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    palette.background.withValues(alpha: topOpacity),
+                    palette.background.withValues(alpha: middleOpacity),
+                    palette.background,
+                  ],
+                  stops: const [0, .52, 1],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -4061,6 +5716,7 @@ class ProfileChoiceTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     final isNew = profile == null;
+    final selectedProfile = profile;
     return SizedBox(
       width: width,
       child: Column(
@@ -4072,70 +5728,99 @@ class ProfileChoiceTile extends StatelessWidget {
               width: width,
               height: width,
               decoration: BoxDecoration(
-                color: palette.surfaceLowest,
-                borderRadius: BorderRadius.circular(17),
+                color: isNew ? palette.surfaceLow : Colors.transparent,
+                borderRadius: BorderRadius.circular(5),
                 border: Border.all(
                   color: isNew ? palette.outlineVariant : Colors.transparent,
                 ),
-                boxShadow: [
-                  BoxShadow(
-                    color: palette.shadow,
-                    blurRadius: 12,
-                    offset: const Offset(0, 5),
-                  ),
-                ],
               ),
               child: isNew
-                  ? Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Container(
-                          width: 34,
-                          height: 34,
-                          decoration: BoxDecoration(
-                            color: palette.surfaceLow,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            Icons.add_rounded,
-                            color: palette.onSurface,
-                            size: 22,
-                          ),
-                        ),
-                        const SizedBox(height: 7),
-                        Text(
-                          'Nouveau',
-                          style: GoogleFonts.oswald(
-                            fontSize: 10.5,
-                            color: palette.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    )
-                  : ClipRRect(
-                      borderRadius: BorderRadius.circular(16),
-                      child: AvatarView(
-                        avatar: profile!.avatar,
-                        fallbackText: profile!.pseudo,
-                        size: width,
-                        radius: 16,
-                      ),
+                  ? Icon(Icons.add_rounded, color: palette.onSurface, size: 28)
+                  : AvatarView(
+                      avatar: selectedProfile!.avatar,
+                      fallbackText: selectedProfile.pseudo,
+                      size: width,
+                      radius: 5,
                     ),
             ),
           ),
-          const SizedBox(height: 7),
+          const SizedBox(height: 4),
           Text(
             isNew ? 'Nouveau' : profile!.pseudo,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
             style: GoogleFonts.oswald(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w500,
-              color: palette.onSurface,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: isNew ? palette.onSurfaceVariant : palette.onSurface,
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+```
+
+## `lib/screens/auth/login_transition_screen.dart`
+
+```dart
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+
+import '../../core/app_palette.dart';
+import '../../data/models/user_profile.dart';
+import '../../widgets/avatar_view.dart';
+
+class LoginTransitionScreen extends StatelessWidget {
+  const LoginTransitionScreen({super.key, required this.profile});
+
+  final UserProfile profile;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final avatarSize = math.max(
+      0.0,
+      math.min(208.0, math.min(size.width - 48, size.height * 0.28)),
+    );
+
+    return Scaffold(
+      backgroundColor: BrandColors.ink,
+      body: SafeArea(
+        child: Center(
+          child: Semantics(
+            liveRegion: true,
+            label: 'Connexion au compte en cours',
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Semantics(
+                  image: true,
+                  label: 'Avatar de ${profile.pseudo}',
+                  child: AvatarView(
+                    avatar: profile.avatar,
+                    fallbackText: profile.pseudo,
+                    size: avatarSize,
+                    radius: 12,
+                  ),
+                ),
+                const SizedBox(height: 40),
+                SizedBox.square(
+                  dimension: 72,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 4.5,
+                    color: BrandColors.pink,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    semanticsLabel: 'Chargement',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -4155,49 +5840,84 @@ import '../../core/validators.dart';
 import '../../data/repositories/auth_repository.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/settings_provider.dart';
-import '../../widgets/app_buttons.dart';
 import '../../widgets/app_fields.dart';
 import '../../widgets/auth_widgets.dart';
 import '../../widgets/showflix_logo.dart';
 
-class RegisterScreen extends ConsumerStatefulWidget {
-  const RegisterScreen({super.key});
+class SignupScreen extends ConsumerStatefulWidget {
+  const SignupScreen({super.key, this.returnFromAvatar = false});
+
+  final bool returnFromAvatar;
 
   @override
-  ConsumerState<RegisterScreen> createState() => _RegisterScreenState();
+  ConsumerState<SignupScreen> createState() => _SignupScreenState();
 }
 
-class _RegisterScreenState extends ConsumerState<RegisterScreen> {
-  final _formKey = GlobalKey<FormState>();
+typedef RegisterScreen = SignupScreen;
+
+class _SignupScreenState extends ConsumerState<SignupScreen> {
   final _pseudoController = TextEditingController();
   final _passwordController = TextEditingController();
-  final _confirmController = TextEditingController();
 
   bool _rememberMe = true;
   bool _obscurePassword = true;
-  bool _obscureConfirmation = true;
   bool _submitting = false;
+  bool _initialized = false;
   String? _error;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_initialized) return;
+    if (widget.returnFromAvatar) {
+      final profile = ref.read(authProvider);
+      _pseudoController.text = profile?.pseudo ?? '';
+      _rememberMe = profile?.rememberMe ?? true;
+    }
+    _initialized = true;
+  }
 
   @override
   void dispose() {
     _pseudoController.dispose();
     _passwordController.dispose();
-    _confirmController.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
-    FocusScope.of(context).unfocus();
+    if (Validators.pseudo(_pseudoController.text) != null ||
+        (!widget.returnFromAvatar &&
+            Validators.password(_passwordController.text) != null)) {
+      setState(() {
+        _error = widget.returnFromAvatar
+            ? 'Choisissez un prénom ou pseudo valide.'
+            : 'Complétez tous les champs (mot de passe de 6 caractères minimum).';
+      });
+      return;
+    }
 
+    FocusScope.of(context).unfocus();
     setState(() {
       _submitting = true;
       _error = null;
     });
 
     try {
-      final profile = await ref.read(authProvider.notifier).register(
+      if (widget.returnFromAvatar) {
+        await ref
+            .read(authProvider.notifier)
+            .updateCurrentProfile(
+              pseudo: _pseudoController.text,
+              rememberMe: _rememberMe,
+            );
+        if (!mounted) return;
+        context.go('/avatar?source=signup');
+        return;
+      }
+
+      final profile = await ref
+          .read(authProvider.notifier)
+          .register(
             pseudo: _pseudoController.text,
             password: _passwordController.text,
             rememberMe: _rememberMe,
@@ -4218,225 +5938,463 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
         _submitting = false;
         _error = 'Création du compte impossible. Réessayez.';
       });
+    } finally {
+      if (!widget.returnFromAvatar) {
+        ref.read(authProvider.notifier).finishRegistrationFlow();
+      }
     }
+  }
+
+  void _clearError() {
+    if (_error != null) setState(() => _error = null);
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final viewportHeight = MediaQuery.sizeOf(context).height;
+
     return Scaffold(
-      body: Stack(
-        children: [
-          const Positioned(
-            top: 0,
-            left: 0,
-            right: 0,
-            child: AuthHero(
-              asset: 'assets/images/hero_register.jpg',
-              height: 320,
-              alignment: Alignment.topCenter,
-            ),
-          ),
-          SafeArea(
+      backgroundColor: palette.background,
+      body: SingleChildScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.only(bottom: 48),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 448),
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                _SignupHero(height: viewportHeight * .58),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 10, 16, 0),
-                  child: Row(
-                    children: [
-                      const ShowFlixLogo(fontSize: 27),
-                      const Spacer(),
-                      TextButton(
-                        onPressed: _submitting
-                            ? null
-                            : () => context.go('/login'),
-                        child: const Text('Se connecter'),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.only(top: 218),
-                    keyboardDismissBehavior:
-                        ScrollViewKeyboardDismissBehavior.onDrag,
-                    children: [
-                      Container(
-                        decoration: BoxDecoration(
-                          color: palette.background,
-                          borderRadius: const BorderRadius.vertical(
-                            top: Radius.circular(28),
+                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
+                  child: AutofillGroup(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        AppTextField(
+                          controller: _pseudoController,
+                          label: 'Prénom ou pseudo',
+                          hint: 'Erza',
+                          keyboardType: TextInputType.name,
+                          textInputAction: TextInputAction.next,
+                          textCapitalization: TextCapitalization.words,
+                          autofillHints: const [AutofillHints.name],
+                          underline: true,
+                          labelGap: 4,
+                          labelColor: isDark
+                              ? palette.secondary
+                              : palette.primary,
+                          hintFontSize: 16,
+                          textStyle: GoogleFonts.oswald(
+                            fontSize: 16,
+                            height: 1.5,
+                            color: palette.onSurface,
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 10,
+                          ),
+                          onChanged: (_) => _clearError(),
+                        ),
+                        if (!widget.returnFromAvatar) ...[
+                          const SizedBox(height: 16),
+                          AppTextField(
+                            controller: _passwordController,
+                            label: 'Mot de passe',
+                            hint: '6 caractères minimum',
+                            keyboardType: TextInputType.visiblePassword,
+                            textInputAction: TextInputAction.done,
+                            onFieldSubmitted: (_) => _submit(),
+                            autofillHints: const [AutofillHints.newPassword],
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            obscureText: _obscurePassword,
+                            onChanged: (_) => _clearError(),
+                            underline: true,
+                            labelGap: 4,
+                            labelColor: isDark
+                                ? palette.secondary
+                                : palette.primary,
+                            hintFontSize: 16,
+                            textStyle: GoogleFonts.oswald(
+                              fontSize: 16,
+                              height: 1.5,
+                              color: palette.onSurface,
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 10,
+                            ),
+                            suffix: IconButton(
+                              tooltip: _obscurePassword
+                                  ? 'Afficher le mot de passe'
+                                  : 'Masquer le mot de passe',
+                              onPressed: () => setState(
+                                () => _obscurePassword = !_obscurePassword,
+                              ),
+                              constraints: const BoxConstraints.tightFor(
+                                width: 36,
+                                height: 36,
+                              ),
+                              padding: EdgeInsets.zero,
+                              visualDensity: VisualDensity.compact,
+                              icon: AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 120),
+                                child: Icon(
+                                  _obscurePassword
+                                      ? Icons.visibility_outlined
+                                      : Icons.visibility_off_outlined,
+                                  key: ValueKey(_obscurePassword),
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Une connexion Internet est nécessaire pour créer '
+                            'et vérifier votre pseudo. Le compte sera ensuite '
+                            'conservé sur cet appareil pour un usage hors ligne.',
+                            style: GoogleFonts.oswald(
+                              fontSize: 11.5,
+                              height: 1.4,
+                              color: palette.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 4),
+                        Theme(
+                          data: Theme.of(context).copyWith(
+                            checkboxTheme: CheckboxThemeData(
+                              fillColor: WidgetStateProperty.resolveWith(
+                                (states) =>
+                                    states.contains(WidgetState.selected)
+                                    ? palette.primary
+                                    : palette.surfaceLow,
+                              ),
+                              checkColor: const WidgetStatePropertyAll(
+                                Colors.white,
+                              ),
+                              side: BorderSide(color: palette.outlineVariant),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                            ),
+                          ),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            child: RememberMeTile(
+                              value: _rememberMe,
+                              compact: true,
+                              onChanged: _submitting
+                                  ? (_) {}
+                                  : (value) =>
+                                        setState(() => _rememberMe = value),
+                            ),
                           ),
                         ),
-                        padding: const EdgeInsets.fromLTRB(24, 26, 24, 30),
-                        child: Form(
-                          key: _formKey,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Créer un compte',
-                                style: GoogleFonts.anton(
-                                  fontSize: 33,
-                                  height: 1.05,
-                                  color: palette.onSurface,
+                        if (_error != null) ...[
+                          const SizedBox(height: 8),
+                          Semantics(
+                            liveRegion: true,
+                            label: _error,
+                            child: ExcludeSemantics(
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
                                 ),
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                'Organisez vos films et séries en quelques secondes.',
-                                style: GoogleFonts.oswald(
-                                  fontSize: 14.5,
-                                  height: 1.45,
-                                  color: palette.onSurfaceVariant,
+                                decoration: BoxDecoration(
+                                  color: palette.errorContainer,
+                                  borderRadius: BorderRadius.circular(8),
                                 ),
-                              ),
-                              const SizedBox(height: 24),
-                              AppTextField(
-                                controller: _pseudoController,
-                                label: 'Prénom ou pseudo',
-                                hint: 'Ex. Camille',
-                                prefixIcon: Icons.person_outline_rounded,
-                                textInputAction: TextInputAction.next,
-                                textCapitalization: TextCapitalization.words,
-                                validator: Validators.pseudo,
-                              ),
-                              const SizedBox(height: 16),
-                              AppTextField(
-                                controller: _passwordController,
-                                label: 'Mot de passe',
-                                hint: '6 caractères minimum',
-                                prefixIcon: Icons.lock_outline_rounded,
-                                obscureText: _obscurePassword,
-                                textInputAction: TextInputAction.next,
-                                validator: Validators.password,
-                                suffix: IconButton(
-                                  onPressed: () => setState(
-                                    () => _obscurePassword = !_obscurePassword,
-                                  ),
-                                  icon: Icon(
-                                    _obscurePassword
-                                        ? Icons.visibility_outlined
-                                        : Icons.visibility_off_outlined,
-                                    size: 20,
+                                child: Text(
+                                  _error!,
+                                  style: GoogleFonts.oswald(
+                                    fontSize: 14,
+                                    height: 1.4,
+                                    color: palette.onErrorContainer,
                                   ),
                                 ),
                               ),
-                              const SizedBox(height: 16),
-                              AppTextField(
-                                controller: _confirmController,
-                                label: 'Confirmation du mot de passe',
-                                hint: 'Retapez votre mot de passe',
-                                prefixIcon: Icons.lock_reset_rounded,
-                                obscureText: _obscureConfirmation,
-                                textInputAction: TextInputAction.done,
-                                onFieldSubmitted: (_) => _submit(),
-                                validator: (value) => Validators.confirmPassword(
-                                  value,
-                                  _passwordController.text,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        Center(
+                          child: SizedBox(
+                            height: 48,
+                            child: ElevatedButton(
+                              onPressed: _submitting ? null : _submit,
+                              style: ButtonStyle(
+                                minimumSize: const WidgetStatePropertyAll(
+                                  Size(0, 48),
                                 ),
-                                suffix: IconButton(
-                                  onPressed: () => setState(
-                                    () => _obscureConfirmation =
-                                        !_obscureConfirmation,
+                                padding: const WidgetStatePropertyAll(
+                                  EdgeInsets.symmetric(horizontal: 24),
+                                ),
+                                elevation: const WidgetStatePropertyAll(0),
+                                shape: const WidgetStatePropertyAll(
+                                  RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.all(
+                                      Radius.circular(3),
+                                    ),
                                   ),
-                                  icon: Icon(
-                                    _obscureConfirmation
-                                        ? Icons.visibility_outlined
-                                        : Icons.visibility_off_outlined,
-                                    size: 20,
+                                ),
+                                backgroundColor:
+                                    WidgetStateProperty.resolveWith((states) {
+                                      final active =
+                                          states.contains(
+                                            WidgetState.pressed,
+                                          ) ||
+                                          states.contains(WidgetState.hovered);
+                                      if (active) {
+                                        return isDark
+                                            ? palette.primary
+                                            : palette.primaryContainer;
+                                      }
+                                      return isDark
+                                          ? palette.primaryContainer
+                                          : palette.primary;
+                                    }),
+                                foregroundColor:
+                                    WidgetStateProperty.resolveWith((states) {
+                                      final active =
+                                          states.contains(
+                                            WidgetState.pressed,
+                                          ) ||
+                                          states.contains(WidgetState.hovered);
+                                      if (active) {
+                                        return isDark
+                                            ? palette.onPrimary
+                                            : palette.onPrimaryContainer;
+                                      }
+                                      return isDark
+                                          ? palette.onPrimaryContainer
+                                          : palette.onPrimary;
+                                    }),
+                                textStyle: WidgetStatePropertyAll(
+                                  GoogleFonts.oswald(
+                                    fontSize: 16,
+                                    height: 1.25,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                 ),
                               ),
-                              const SizedBox(height: 14),
-                              RememberMeTile(
-                                value: _rememberMe,
-                                onChanged: _submitting
-                                    ? (_) {}
-                                    : (value) =>
-                                        setState(() => _rememberMe = value),
-                              ),
-                              if (_error != null) ...[
-                                const SizedBox(height: 12),
-                                Container(
-                                  width: double.infinity,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 10,
+                              child: _submitting
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            widget.returnFromAvatar
+                                                ? 'Continuer vers mon avatar'
+                                                : 'Commencer sur ShowFlix',
+                                          ),
+                                          const SizedBox(width: 8),
+                                          const Icon(
+                                            Icons.arrow_forward,
+                                            size: 16,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                            ),
+                          ),
+                        ),
+                        if (!widget.returnFromAvatar) ...[
+                          const SizedBox(height: 8),
+                          Center(
+                            child: Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  'Déjà un compte ? ',
+                                  style: GoogleFonts.oswald(
+                                    fontSize: 14,
+                                    height: 20 / 14,
+                                    color: palette.onSurfaceVariant,
                                   ),
-                                  decoration: BoxDecoration(
-                                    color: palette.errorContainer,
-                                    borderRadius: BorderRadius.circular(8),
+                                ),
+                                TextButton(
+                                  onPressed: _submitting
+                                      ? null
+                                      : () => context.go('/login'),
+                                  style: ButtonStyle(
+                                    foregroundColor:
+                                        WidgetStateProperty.resolveWith(
+                                          (states) =>
+                                              states.contains(
+                                                    WidgetState.hovered,
+                                                  ) ||
+                                                  states.contains(
+                                                    WidgetState.pressed,
+                                                  )
+                                              ? palette.primary
+                                              : palette.onSurface,
+                                        ),
+                                    padding: const WidgetStatePropertyAll(
+                                      EdgeInsets.symmetric(horizontal: 4),
+                                    ),
+                                    minimumSize: const WidgetStatePropertyAll(
+                                      Size(0, 44),
+                                    ),
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    textStyle: WidgetStatePropertyAll(
+                                      GoogleFonts.oswald(
+                                        fontSize: 14,
+                                        height: 20 / 14,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
                                   ),
-                                  child: Text(
-                                    _error!,
-                                    style: GoogleFonts.oswald(
-                                      fontSize: 12.5,
-                                      color: palette.onErrorContainer,
+                                  child: const Text(
+                                    'Se connecter',
+                                    style: TextStyle(
+                                      decoration: TextDecoration.underline,
+                                      decorationThickness: 1,
                                     ),
                                   ),
                                 ),
                               ],
-                              const SizedBox(height: 22),
-                              PrimaryActionButton(
-                                label: 'Commencer sur ShowFlix',
-                                icon: Icons.arrow_forward_rounded,
-                                loading: _submitting,
-                                onPressed: _submit,
-                              ),
-                              const SizedBox(height: 18),
-                              Center(
-                                child: Wrap(
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      'Déjà un compte ?',
-                                      style: GoogleFonts.oswald(
-                                        fontSize: 13,
-                                        color: palette.onSurfaceVariant,
-                                      ),
-                                    ),
-                                    TextButton(
-                                      onPressed: _submitting
-                                          ? null
-                                          : () => context.go('/login'),
-                                      child: const Text('Se connecter'),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Center(
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.shield_outlined,
-                                      size: 12,
-                                      color: palette.outline,
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Text(
-                                      'Compte local · aucune donnée synchronisée',
-                                      style: GoogleFonts.oswald(
-                                        fontSize: 10.5,
-                                        color: palette.outline,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
-                        ),
-                      ),
-                    ],
+                        ],
+                      ],
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-        ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SignupHero extends StatelessWidget {
+  const _SignupHero({required this.height});
+
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final background = palette.background;
+
+    return SizedBox(
+      height: height,
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Transform.scale(
+              scale: 1.05,
+              child: Image.asset(
+                'assets/images/hero_login.jpg',
+                fit: BoxFit.cover,
+                alignment: Alignment.center,
+              ),
+            ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    background.withValues(alpha: isDark ? .4 : .65),
+                    background.withValues(alpha: isDark ? .8 : .85),
+                    background,
+                  ],
+                  stops: const [0, .5, 1],
+                ),
+              ),
+            ),
+            Positioned(
+              top: MediaQuery.paddingOf(context).top + 24,
+              left: 24,
+              right: 24,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FittedBox(
+                      alignment: Alignment.centerLeft,
+                      fit: BoxFit.scaleDown,
+                      child: const ShowFlixLogo(fontSize: 24),
+                    ),
+                  ),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: TextButton(
+                      onPressed: () => context.go('/login'),
+                      style: ButtonStyle(
+                        foregroundColor: WidgetStateProperty.resolveWith(
+                          (states) =>
+                              states.contains(WidgetState.hovered) ||
+                                  states.contains(WidgetState.pressed)
+                              ? palette.primary
+                              : palette.onSurface,
+                        ),
+                        padding: const WidgetStatePropertyAll(
+                          EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        minimumSize: const WidgetStatePropertyAll(Size(0, 44)),
+                        textStyle: WidgetStatePropertyAll(
+                          GoogleFonts.oswald(
+                            fontSize: 14,
+                            height: 18 / 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      child: const Text('Se connecter'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 24,
+              right: 24,
+              bottom: 12,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Créer un compte',
+                    style: GoogleFonts.anton(
+                      fontSize: 22,
+                      height: 28 / 22,
+                      color: palette.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Organisez vos films et séries en quelques secondes.',
+                    style: GoogleFonts.oswald(
+                      fontSize: 14,
+                      height: 20 / 14,
+                      color: palette.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -4457,10 +6415,10 @@ import '../../core/formatters.dart';
 import '../../data/models/titre.dart';
 import '../../providers/dashboard_provider.dart';
 import '../../providers/titres_provider.dart';
+import '../../widgets/app_buttons.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/poster_image.dart';
 import '../../widgets/section_header.dart';
-import '../../widgets/showflix_logo.dart';
 import '../../widgets/stat_card.dart';
 import '../../widgets/star_rating.dart';
 
@@ -4497,10 +6455,10 @@ class DashboardScreen extends ConsumerWidget {
               if (data.totalCount == 0) {
                 return ListView(
                   physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 110),
+                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 110),
                   children: [
                     const _DashboardHeading(),
-                    const SizedBox(height: 40),
+                    const SizedBox(height: 20),
                     EmptyState(
                       icon: Icons.insights_outlined,
                       title: 'Pas encore de statistiques',
@@ -4518,36 +6476,26 @@ class DashboardScreen extends ConsumerWidget {
                 physics: const AlwaysScrollableScrollPhysics(
                   parent: BouncingScrollPhysics(),
                 ),
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 110),
+                padding: const EdgeInsets.fromLTRB(24, 16, 24, 110),
                 children: [
                   const _DashboardHeading(),
-                  const SizedBox(height: 20),
+                  const SizedBox(height: 12),
                   _StatsGrid(data: data),
-                  SectionHeader(
-                    title: 'Répartition par genre',
-                    padding: const EdgeInsets.only(top: 26, bottom: 12),
-                  ),
                   _GenreChartCard(data: data),
-                  if (data.seriesInProgress.isNotEmpty) ...[
+                  if (data.series.isNotEmpty) ...[
                     SectionHeader(
                       title: 'Séries en cours',
-                      trailing: 'Voir les titres',
+                      trailing: 'Saison & Épisode',
+                      padding: const EdgeInsets.only(top: 14, bottom: 8),
                       onTrailingTap: () {
                         ref.read(titreQueryProvider.notifier).setSeen(false);
                         context.go('/accueil');
                       },
                     ),
-                    _SeriesRow(series: data.seriesInProgress),
+                    _SeriesRow(series: data.series),
                   ],
                   if (data.recentlySeen.isNotEmpty) ...[
-                    SectionHeader(
-                      title: 'Vus récemment',
-                      trailing: 'Tout voir',
-                      onTrailingTap: () {
-                        ref.read(titreQueryProvider.notifier).setSeen(true);
-                        context.go('/accueil');
-                      },
-                    ),
+                    SectionHeader(title: 'Vus récemment'),
                     for (final titre in data.recentlySeen)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 8),
@@ -4572,67 +6520,24 @@ class _DashboardHeading extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
       children: [
-        Row(
-          children: [
-            const ShowFlixLogo(fontSize: 25),
-            const Spacer(),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-              decoration: BoxDecoration(
-                color: palette.surfaceLow,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: palette.outlineVariant),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.insights_rounded,
-                    size: 12,
-                    color: palette.secondary,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    'TABLEAU DE BORD',
-                    style: GoogleFonts.oswald(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.6,
-                      color: palette.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+        SurfaceIconButton(
+          icon: Icons.arrow_back_rounded,
+          tooltip: 'Retour à la liste',
+          onPressed: () => context.go('/accueil'),
         ),
-        const SizedBox(height: 18),
-        Text(
-          'Votre cinéma,',
-          style: GoogleFonts.anton(
-            fontSize: 31,
-            height: 1.02,
-            color: palette.onSurface,
+        Expanded(
+          child: Text(
+            'Tableau de bord',
+            textAlign: TextAlign.center,
+            style: GoogleFonts.anton(fontSize: 16, color: palette.onSurface),
           ),
         ),
-        Text(
-          'en chiffres.',
-          style: GoogleFonts.anton(
-            fontSize: 31,
-            height: 1.02,
-            color: palette.secondary,
-          ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          'Un aperçu de ce que vous avez regardé et de ce qui vous attend.',
-          style: GoogleFonts.oswald(
-            fontSize: 13,
-            height: 1.45,
-            color: palette.onSurfaceVariant,
-          ),
+        SurfaceIconButton(
+          icon: Icons.add_rounded,
+          tooltip: 'Ajouter un titre',
+          onPressed: () => context.push('/titre/ajouter'),
         ),
       ],
     );
@@ -4657,10 +6562,11 @@ class _StatsGrid extends StatelessWidget {
                 value: '${data.seenCount}',
                 subtitle: 'sur ${data.totalCount} titres',
                 icon: Icons.done_all_rounded,
-                accent: palette.success,
+                accent: palette.primary,
+                compact: true,
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
               child: StatCard(
                 label: 'Note moyenne',
@@ -4670,11 +6576,12 @@ class _StatsGrid extends StatelessWidget {
                 subtitle: 'sur 5 étoiles',
                 icon: Icons.star_rounded,
                 accent: palette.star,
+                compact: true,
               ),
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
@@ -4684,16 +6591,18 @@ class _StatsGrid extends StatelessWidget {
                 subtitle: 'de films et séries',
                 icon: Icons.schedule_rounded,
                 accent: palette.primary,
+                compact: true,
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
               child: StatCard(
                 label: 'À voir',
                 value: formatTotalDuration(data.remainingMinutes),
                 subtitle: '${data.toSeeCount} titre(s) en attente',
                 icon: Icons.hourglass_bottom_rounded,
-                accent: palette.secondary,
+                accent: palette.star,
+                compact: true,
               ),
             ),
           ],
@@ -4711,124 +6620,147 @@ class _GenreChartCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    final total = data.genres.fold<int>(0, (sum, genre) => sum + genre.count);
+    final topGenre = data.genres.isEmpty ? null : data.genres.first;
 
     return SectionCard(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 16),
+      padding: const EdgeInsets.all(16),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            height: 178,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                PieChart(
-                  PieChartData(
-                    sectionsSpace: 3,
-                    centerSpaceRadius: 56,
-                    startDegreeOffset: -90,
-                    borderData: FlBorderData(show: false),
-                    sections: [
-                      for (final genre in data.genres)
-                        PieChartSectionData(
-                          value: genre.count.toDouble(),
-                          color: genre.color,
-                          radius: 22,
-                          showTitle: false,
-                        ),
-                    ],
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Répartition par genre',
+                  style: GoogleFonts.anton(
+                    fontSize: 20,
+                    color: palette.onSurface,
                   ),
                 ),
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      '$total',
-                      style: GoogleFonts.anton(
-                        fontSize: 32,
-                        height: 1,
-                        color: palette.onSurface,
-                      ),
-                    ),
-                    Text(
-                      'GENRES',
-                      style: GoogleFonts.oswald(
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 1,
-                        color: palette.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          if (data.genres.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Text(
-                'Ajoutez des genres à vos titres pour voir la répartition.',
-                textAlign: TextAlign.center,
+              ),
+              Text(
+                '${data.totalCount} titres',
                 style: GoogleFonts.oswald(
-                  fontSize: 12.5,
-                  color: palette.outline,
+                  fontSize: 10.5,
+                  color: palette.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (topGenre == null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              child: Center(
+                child: Text(
+                  'Ajoutez des genres à vos titres pour voir la répartition.',
+                  textAlign: TextAlign.center,
+                  style: GoogleFonts.oswald(
+                    fontSize: 12,
+                    color: palette.onSurfaceVariant,
+                  ),
                 ),
               ),
             )
           else
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Column(
-                children: [
-                  for (final genre in data.genres)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 9,
-                            height: 9,
-                            decoration: BoxDecoration(
-                              color: genre.color,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 9),
-                          Expanded(
-                            child: Text(
-                              genre.genre,
-                              style: GoogleFonts.oswald(
-                                fontSize: 13,
-                                color: palette.onSurface,
+            Row(
+              children: [
+                SizedBox(
+                  width: 116,
+                  height: 116,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      PieChart(
+                        PieChartData(
+                          sectionsSpace: 2,
+                          centerSpaceRadius: 34,
+                          startDegreeOffset: -90,
+                          borderData: FlBorderData(show: false),
+                          sections: [
+                            for (final genre in data.genres)
+                              PieChartSectionData(
+                                value: genre.count.toDouble(),
+                                color: genre.color,
+                                radius: 16,
+                                showTitle: false,
                               ),
-                            ),
-                          ),
+                          ],
+                        ),
+                      ),
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                           Text(
-                            '${genre.count}',
-                            style: GoogleFonts.oswald(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w600,
+                            '${topGenre.percentage.toStringAsFixed(0)}%',
+                            style: GoogleFonts.anton(
+                              fontSize: 17,
+                              height: 1,
                               color: palette.onSurface,
                             ),
                           ),
-                          const SizedBox(width: 8),
                           SizedBox(
-                            width: 44,
+                            width: 64,
                             child: Text(
-                              '${genre.percentage.toStringAsFixed(0)} %',
-                              textAlign: TextAlign.right,
+                              topGenre.genre,
+                              textAlign: TextAlign.center,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: GoogleFonts.oswald(
-                                fontSize: 11.5,
+                                fontSize: 9.5,
                                 color: palette.onSurfaceVariant,
                               ),
                             ),
                           ),
                         ],
                       ),
-                    ),
-                ],
-              ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    children: [
+                      for (final genre in data.genres.take(4))
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: genre.color,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  genre.genre,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: GoogleFonts.oswald(
+                                    fontSize: 11.5,
+                                    color: palette.onSurface,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '${genre.percentage.toStringAsFixed(0)}%',
+                                style: GoogleFonts.oswald(
+                                  fontSize: 10.5,
+                                  color: palette.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
             ),
         ],
       ),
@@ -4843,18 +6775,14 @@ class _SeriesRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 214,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        physics: const BouncingScrollPhysics(),
-        itemCount: series.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
-        itemBuilder: (context, index) {
-          final titre = series[index];
-          return _SeriesCard(titre: titre);
-        },
-      ),
+    return Column(
+      children: [
+        for (final titre in series)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _SeriesCard(titre: titre),
+          ),
+      ],
     );
   }
 }
@@ -4867,77 +6795,71 @@ class _SeriesCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return SizedBox(
-      width: 128,
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(11),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () {
-            if (titre.id != null) context.push('/titre/${titre.id}');
-          },
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return Material(
+      color: AppPalette.cardSurface(context),
+      borderRadius: BorderRadius.circular(8),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () {
+          if (titre.id != null) context.push('/titre/${titre.id}');
+        },
+        child: Container(
+          padding: const EdgeInsets.all(8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: palette.outlineVariant),
+          ),
+          child: Row(
             children: [
               ClipRRect(
-                borderRadius: BorderRadius.circular(11),
+                borderRadius: BorderRadius.circular(4),
                 child: SizedBox(
-                  width: 128,
-                  height: 164,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      PosterImage(
-                        path: titre.imagePath,
-                        title: titre.nom,
+                  width: 44,
+                  height: 44,
+                  child: PosterImage(path: titre.imagePath, title: titre.nom),
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      titre.nom,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.anton(
+                        fontSize: 13,
+                        color: palette.onSurface,
                       ),
-                      Positioned(
-                        left: 7,
-                        top: 7,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: palette.surfaceLowest.withValues(alpha: 0.92),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            titre.progressLabel,
-                            style: GoogleFonts.oswald(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w600,
-                              color: palette.onSurface,
-                            ),
-                          ),
-                        ),
+                    ),
+                    Text(
+                      titre.progressLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.oswald(
+                        fontSize: 10.5,
+                        color: palette.onSurfaceVariant,
                       ),
-                    ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: palette.surfaceLowest,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  titre.vu ? 'Terminée' : 'En cours',
+                  style: GoogleFonts.oswald(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w600,
+                    color: palette.onSurface,
                   ),
-                ),
-              ),
-              const SizedBox(height: 7),
-              Text(
-                titre.nom,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.oswald(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  height: 1.2,
-                  color: palette.onSurface,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                '${titre.annee} · ${titre.plateforme}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: GoogleFonts.oswald(
-                  fontSize: 10.5,
-                  color: palette.onSurfaceVariant,
                 ),
               ),
             ],
@@ -4957,7 +6879,7 @@ class _RecentTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return Material(
-      color: palette.surfaceLowest,
+      color: AppPalette.cardSurface(context),
       borderRadius: BorderRadius.circular(10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
@@ -4977,10 +6899,7 @@ class _RecentTile extends StatelessWidget {
                 child: SizedBox(
                   width: 42,
                   height: 60,
-                  child: PosterImage(
-                    path: titre.imagePath,
-                    title: titre.nom,
-                  ),
+                  child: PosterImage(path: titre.imagePath, title: titre.nom),
                 ),
               ),
               const SizedBox(width: 11),
@@ -5041,7 +6960,11 @@ class _TimeSummary extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(Icons.movie_filter_outlined, size: 18, color: palette.primary),
+              Icon(
+                Icons.movie_filter_outlined,
+                size: 18,
+                color: palette.primary,
+              ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -5176,15 +7099,44 @@ class SharedListDetailScreen extends ConsumerWidget {
   }
 }
 
-class _ListDetailBody extends ConsumerWidget {
+class _ListDetailBody extends ConsumerStatefulWidget {
   const _ListDetailBody({required this.detail});
 
   final SharedListDetail detail;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_ListDetailBody> createState() => _ListDetailBodyState();
+}
+
+class _ListDetailBodyState extends ConsumerState<_ListDetailBody> {
+  final _searchController = TextEditingController();
+  int _status = 0;
+  SharedListDetail get detail => widget.detail;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ref = this.ref;
     final palette = AppPalette.of(context);
+    final detail = widget.detail;
     final list = detail.list;
+    final query = _searchController.text.trim().toLowerCase();
+    final visibleItems = detail.items.where((item) {
+      final statusMatches =
+          _status == 0 ||
+          (_status == 1 && !item.titre.vu) ||
+          (_status == 2 && item.titre.vu);
+      final queryMatches =
+          query.isEmpty ||
+          item.titre.nom.toLowerCase().contains(query) ||
+          item.titre.genreLabel.toLowerCase().contains(query);
+      return statusMatches && queryMatches;
+    }).toList();
 
     return Scaffold(
       backgroundColor: palette.background,
@@ -5193,12 +7145,10 @@ class _ListDetailBody extends ConsumerWidget {
           onPressed: () => context.pop(),
           icon: const Icon(Icons.arrow_back_rounded),
         ),
-        title: Text(
-          list.nom,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
+        title: const Text('Liste partagée'),
         actions: [
+          if (!detail.isOwner)
+            TextButton(onPressed: null, child: const Text('Lecture seule')),
           if (detail.isOwner)
             PopupMenuButton<String>(
               icon: const Icon(Icons.more_vert_rounded),
@@ -5237,10 +7187,10 @@ class _ListDetailBody extends ConsumerWidget {
       ),
       body: ListView(
         physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 30),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
         children: [
           Container(
-            padding: const EdgeInsets.all(15),
+            padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               color: palette.surfaceLowest,
               borderRadius: BorderRadius.circular(14),
@@ -5254,8 +7204,8 @@ class _ListDetailBody extends ConsumerWidget {
                     AvatarView(
                       avatar: detail.owner.avatar,
                       fallbackText: detail.owner.pseudo,
-                      size: 42,
-                      radius: 21,
+                      size: 28,
+                      radius: 14,
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -5263,46 +7213,20 @@ class _ListDetailBody extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            detail.isOwner
-                                ? 'Ma liste'
-                                : 'Liste de ${detail.owner.pseudo}',
+                            'Sélection de ${detail.owner.pseudo}',
                             style: GoogleFonts.oswald(
-                              fontSize: 12,
+                              fontSize: 11,
                               color: palette.onSurfaceVariant,
                             ),
                           ),
                           Text(
-                            '${formatCount(detail.items.length, 'titre')} · '
-                            '${list.isPublic ? 'Partagée' : 'Privée'}',
+                            '${formatCount(detail.items.length, 'titre')} partagés · Films & Séries',
                             style: GoogleFonts.oswald(
                               fontSize: 11,
                               color: palette.outline,
                             ),
                           ),
                         ],
-                      ),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: detail.isOwner
-                            ? palette.primary.withValues(alpha: 0.14)
-                            : palette.surfaceLow,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        detail.isOwner ? 'PROPRIÉTAIRE' : 'LECTURE SEULE',
-                        style: GoogleFonts.oswald(
-                          fontSize: 8.5,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.5,
-                          color: detail.isOwner
-                              ? palette.primary
-                              : palette.onSurfaceVariant,
-                        ),
                       ),
                     ),
                   ],
@@ -5318,14 +7242,7 @@ class _ListDetailBody extends ConsumerWidget {
                     ),
                   ),
                 ],
-                const SizedBox(height: 12),
-                Text(
-                  'Créée le ${formatFrenchDate(list.createdAt)}',
-                  style: GoogleFonts.oswald(
-                    fontSize: 10.5,
-                    color: palette.outline,
-                  ),
-                ),
+                const SizedBox(height: 8),
                 if (!detail.isOwner) ...[
                   const SizedBox(height: 14),
                   SizedBox(
@@ -5333,7 +7250,7 @@ class _ListDetailBody extends ConsumerWidget {
                     child: PrimaryActionButton(
                       label: 'Importer toute la liste',
                       icon: Icons.download_rounded,
-                      height: 46,
+                      height: 34,
                       onPressed: () => _importAll(context, ref),
                     ),
                   ),
@@ -5357,8 +7274,48 @@ class _ListDetailBody extends ConsumerWidget {
               ),
             )
           else ...[
-            const SizedBox(height: 16),
-            for (final item in detail.items)
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                for (var index = 0; index < 3; index++)
+                  Expanded(
+                    child: Padding(
+                      padding: EdgeInsets.only(right: index == 2 ? 0 : 4),
+                      child: _SharedFilterTab(
+                        label: [
+                          'Tout (${detail.items.length})',
+                          'À voir (${detail.items.where((i) => !i.titre.vu).length})',
+                          'Déjà vus (${detail.items.where((i) => i.titre.vu).length})',
+                        ][index],
+                        selected: _status == index,
+                        onTap: () => setState(() => _status = index),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              height: 36,
+              child: TextField(
+                controller: _searchController,
+                onChanged: (_) => setState(() {}),
+                style: GoogleFonts.oswald(
+                  fontSize: 12,
+                  color: palette.onSurface,
+                ),
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search_rounded, size: 16),
+                  hintText: 'Rechercher un titre ou un genre…',
+                  contentPadding: EdgeInsets.symmetric(
+                    vertical: 0,
+                    horizontal: 8,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            for (final item in visibleItems)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: _SharedItemTile(
@@ -5389,10 +7346,7 @@ class _ListDetailBody extends ConsumerWidget {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => _AddTitlesSheet(
-        listId: listId,
-        existingNames: existing,
-      ),
+      builder: (_) => _AddTitlesSheet(listId: listId, existingNames: existing),
     );
     ref.invalidate(sharedListDetailProvider(listId));
     ref.invalidate(mySharedListsProvider);
@@ -5403,9 +7357,9 @@ class _ListDetailBody extends ConsumerWidget {
 
   Future<void> _toggleVisibility(BuildContext context, WidgetRef ref) async {
     final list = detail.list;
-    await ref.read(sharedListRepositoryProvider).update(
-          list.copyWith(isPublic: !list.isPublic),
-        );
+    await ref
+        .read(sharedListRepositoryProvider)
+        .update(list.copyWith(isPublic: !list.isPublic));
     ref.invalidate(sharedListDetailProvider(list.id ?? 0));
     ref.invalidate(mySharedListsProvider);
     ref.invalidate(sharedWithMeProvider);
@@ -5427,9 +7381,7 @@ class _ListDetailBody extends ConsumerWidget {
       destructive: true,
     );
     if (!confirmed || list.id == null || !context.mounted) return;
-    await ref
-        .read(sharedListRepositoryProvider)
-        .delete(list.id!, list.ownerId);
+    await ref.read(sharedListRepositoryProvider).delete(list.id!, list.ownerId);
     ref.invalidate(mySharedListsProvider);
     ref.invalidate(sharedWithMeProvider);
     if (!context.mounted) return;
@@ -5455,8 +7407,7 @@ class _ListDetailBody extends ConsumerWidget {
     WidgetRef ref,
     Titre titre,
   ) async {
-    final imported =
-        await ref.read(titresProvider.notifier).importTitre(titre);
+    final imported = await ref.read(titresProvider.notifier).importTitre(titre);
     if (!context.mounted) return;
     AppSnackBar.show(
       context,
@@ -5503,10 +7454,10 @@ class _SharedItemTile extends StatelessWidget {
     final palette = AppPalette.of(context);
     final titre = item.titre;
     return Container(
-      padding: const EdgeInsets.all(8),
+      padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
         color: palette.surfaceLowest,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: palette.outlineVariant),
       ),
       child: Row(
@@ -5514,12 +7465,9 @@ class _SharedItemTile extends StatelessWidget {
           ClipRRect(
             borderRadius: BorderRadius.circular(6),
             child: SizedBox(
-              width: 44,
-              height: 64,
-              child: PosterImage(
-                path: titre.imagePath,
-                title: titre.nom,
-              ),
+              width: 48,
+              height: 70,
+              child: PosterImage(path: titre.imagePath, title: titre.nom),
             ),
           ),
           const SizedBox(width: 10),
@@ -5554,13 +7502,23 @@ class _SharedItemTile extends StatelessWidget {
               ],
             ),
           ),
-          IconButton(
-            onPressed: isOwner ? onRemove : onImport,
-            tooltip: isOwner ? 'Retirer' : 'Importer',
-            icon: Icon(
-              isOwner ? Icons.close_rounded : Icons.download_rounded,
-              size: 19,
-              color: isOwner ? palette.error : palette.primary,
+          SizedBox(
+            width: 92,
+            child: TextButton.icon(
+              onPressed: isOwner ? onRemove : onImport,
+              icon: Icon(
+                isOwner ? Icons.close_rounded : Icons.download_rounded,
+                size: 12,
+              ),
+              label: Text(
+                isOwner ? 'Retirer' : 'Ajouter à ma liste',
+                maxLines: 1,
+                style: GoogleFonts.oswald(fontSize: 9),
+              ),
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 28),
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+              ),
             ),
           ),
         ],
@@ -5569,11 +7527,42 @@ class _SharedItemTile extends StatelessWidget {
   }
 }
 
-class _AddTitlesSheet extends ConsumerStatefulWidget {
-  const _AddTitlesSheet({
-    required this.listId,
-    required this.existingNames,
+class _SharedFilterTab extends StatelessWidget {
+  const _SharedFilterTab({
+    required this.label,
+    required this.selected,
+    required this.onTap,
   });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return SizedBox(
+      height: 30,
+      child: FilledButton(
+        onPressed: onTap,
+        style: FilledButton.styleFrom(
+          backgroundColor: selected ? palette.secondary : palette.surfaceLow,
+          foregroundColor: selected ? palette.onSecondary : palette.onSurface,
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          minimumSize: Size.zero,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+        ),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(label, style: GoogleFonts.oswald(fontSize: 10)),
+        ),
+      ),
+    );
+  }
+}
+
+class _AddTitlesSheet extends ConsumerStatefulWidget {
+  const _AddTitlesSheet({required this.listId, required this.existingNames});
 
   final int listId;
   final Set<String> existingNames;
@@ -5703,7 +7692,8 @@ class _AddTitlesSheetState extends ConsumerState<_AddTitlesSheet> {
                   separatorBuilder: (_, __) => const SizedBox(height: 6),
                   itemBuilder: (context, index) {
                     final titre = filtered[index];
-                    final alreadyInList = widget.existingNames.contains(titre.nom) ||
+                    final alreadyInList =
+                        widget.existingNames.contains(titre.nom) ||
                         _added.contains(titre.nom);
                     return Container(
                       padding: const EdgeInsets.all(7),
@@ -5927,7 +7917,7 @@ class _MyListsTab extends ConsumerWidget {
           onRefresh: () async => ref.invalidate(mySharedListsProvider),
           child: ListView.separated(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 100),
+            padding: const EdgeInsets.fromLTRB(24, 16, 24, 100),
             itemCount: lists.length,
             separatorBuilder: (_, __) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
@@ -5978,9 +7968,9 @@ class _MyListsTab extends ConsumerWidget {
     WidgetRef ref,
     SharedList list,
   ) async {
-    await ref.read(sharedListRepositoryProvider).update(
-          list.copyWith(isPublic: !list.isPublic),
-        );
+    await ref
+        .read(sharedListRepositoryProvider)
+        .update(list.copyWith(isPublic: !list.isPublic));
     ref.invalidate(mySharedListsProvider);
     if (!context.mounted) return;
     AppSnackBar.show(
@@ -6003,9 +7993,7 @@ class _MyListsTab extends ConsumerWidget {
       destructive: true,
     );
     if (!confirmed || list.id == null || !context.mounted) return;
-    await ref
-        .read(sharedListRepositoryProvider)
-        .delete(list.id!, list.ownerId);
+    await ref.read(sharedListRepositoryProvider).delete(list.id!, list.ownerId);
     ref.invalidate(mySharedListsProvider);
     ref.invalidate(sharedWithMeProvider);
     if (!context.mounted) return;
@@ -6052,7 +8040,7 @@ class _ReceivedListsTab extends ConsumerWidget {
           onRefresh: () async => ref.invalidate(sharedWithMeProvider),
           child: ListView.separated(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 100),
+            padding: const EdgeInsets.fromLTRB(24, 16, 24, 100),
             itemCount: lists.length,
             separatorBuilder: (_, __) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
@@ -6679,6 +8667,30 @@ class _FriendBody extends ConsumerWidget {
                     onPressed: () => _removeFriend(context, ref),
                   ),
                 )
+              else if (data.friendshipStatus == 'outgoing')
+                const SecondaryActionButton(
+                  label: 'Demande envoyée',
+                  icon: Icons.schedule_rounded,
+                  height: 42,
+                  onPressed: null,
+                )
+              else if (data.friendshipStatus == 'incoming')
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: 'Refuser la demande',
+                      onPressed: () => _declineFriendRequest(context, ref),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                    PrimaryActionButton(
+                      label: 'Accepter',
+                      icon: Icons.check_rounded,
+                      height: 42,
+                      onPressed: () => _acceptFriendRequest(context, ref),
+                    ),
+                  ],
+                )
               else
                 SizedBox(
                   width: 190,
@@ -6706,10 +8718,7 @@ class _FriendBody extends ConsumerWidget {
                 label: profile.isPublic ? 'Titres' : 'Privé',
               ),
               _statDivider(palette),
-              _FriendStat(
-                value: '${data.sharedLists.length}',
-                label: 'Listes',
-              ),
+              _FriendStat(value: '${data.sharedLists.length}', label: 'Listes'),
               _statDivider(palette),
               _FriendStat(
                 value: '${data.sharedTitlesCount}',
@@ -6775,10 +8784,7 @@ class _FriendBody extends ConsumerWidget {
               alignment: Alignment.centerLeft,
               child: Text(
                 '+ ${titles.length - 6} autres titres dans sa collection',
-                style: GoogleFonts.oswald(
-                  fontSize: 11,
-                  color: palette.outline,
-                ),
+                style: GoogleFonts.oswald(fontSize: 11, color: palette.outline),
               ),
             ),
         ],
@@ -6800,10 +8806,7 @@ class _FriendBody extends ConsumerWidget {
         Center(
           child: Text(
             'Les listes d’un ami sont en lecture seule.',
-            style: GoogleFonts.oswald(
-              fontSize: 10.5,
-              color: palette.outline,
-            ),
+            style: GoogleFonts.oswald(fontSize: 10.5, color: palette.outline),
           ),
         ),
       ],
@@ -6811,11 +8814,7 @@ class _FriendBody extends ConsumerWidget {
   }
 
   Widget _statDivider(AppPalette palette) {
-    return Container(
-      width: 1,
-      height: 38,
-      color: palette.outlineVariant,
-    );
+    return Container(width: 1, height: 38, color: palette.outlineVariant);
   }
 
   Widget _emptyBlock(
@@ -6854,19 +8853,52 @@ class _FriendBody extends ConsumerWidget {
     if (me?.id == null) return;
     await ref.read(friendRepositoryProvider).addFriend(me!.id!, friendId);
     ref.invalidate(friendProfileProvider(friendId));
+    ref.invalidate(friendRequestsProvider);
     ref.invalidate(friendsProvider);
     ref.invalidate(friendSuggestionsProvider);
     ref.invalidate(friendsCountProvider);
     if (!context.mounted) return;
-    AppSnackBar.show(context, 'Amitié ajoutée.');
+    AppSnackBar.show(context, 'Demande d’amitié envoyée.');
+  }
+
+  Future<void> _acceptFriendRequest(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final me = ref.read(authProvider);
+    if (me?.id == null) return;
+    await ref
+        .read(friendRepositoryProvider)
+        .acceptFriendRequest(me!.id!, friendId);
+    ref.invalidate(friendProfileProvider(friendId));
+    ref.invalidate(friendRequestsProvider);
+    ref.invalidate(friendsProvider);
+    ref.invalidate(friendsCountProvider);
+    if (!context.mounted) return;
+    AppSnackBar.show(context, 'Demande acceptée.');
+  }
+
+  Future<void> _declineFriendRequest(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final me = ref.read(authProvider);
+    if (me?.id == null) return;
+    await ref
+        .read(friendRepositoryProvider)
+        .declineFriendRequest(me!.id!, friendId);
+    ref.invalidate(friendProfileProvider(friendId));
+    ref.invalidate(friendRequestsProvider);
+    ref.invalidate(friendSuggestionsProvider);
+    if (!context.mounted) return;
+    AppSnackBar.show(context, 'Demande refusée.');
   }
 
   Future<void> _removeFriend(BuildContext context, WidgetRef ref) async {
     final confirmed = await showConfirmDialog(
       context,
       title: 'Retirer cet ami ?',
-      message:
-          'Vous ne verrez plus ses listes partagées. Vous pourrez le ré-ajouter plus tard.',
+      message: 'Vous ne verrez plus ses listes partagées. Vous pourrez le ré-ajouter plus tard.',
       confirmLabel: 'Retirer',
       destructive: true,
     );
@@ -6882,13 +8914,8 @@ class _FriendBody extends ConsumerWidget {
     AppSnackBar.show(context, 'Amitié retirée.');
   }
 
-  Future<void> _import(
-    BuildContext context,
-    WidgetRef ref,
-    Titre titre,
-  ) async {
-    final imported =
-        await ref.read(titresProvider.notifier).importTitre(titre);
+  Future<void> _import(BuildContext context, WidgetRef ref, Titre titre) async {
+    final imported = await ref.read(titresProvider.notifier).importTitre(titre);
     if (!context.mounted) return;
     AppSnackBar.show(
       context,
@@ -7065,10 +9092,7 @@ class _FriendTitleTile extends StatelessWidget {
                 child: SizedBox(
                   width: 40,
                   height: 58,
-                  child: PosterImage(
-                    path: titre.imagePath,
-                    title: titre.nom,
-                  ),
+                  child: PosterImage(path: titre.imagePath, title: titre.nom),
                 ),
               ),
               const SizedBox(width: 10),
@@ -7385,6 +9409,8 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
 ## `lib/screens/profile/profile_screen.dart`
 
 ```dart
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -7403,7 +9429,6 @@ import '../../widgets/app_snackbar.dart';
 import '../../widgets/avatar_view.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/shared_list_dialogs.dart';
-import '../../widgets/showflix_logo.dart';
 
 class ProfileScreen extends ConsumerWidget {
   const ProfileScreen({super.key});
@@ -7418,24 +9443,33 @@ class ProfileScreen extends ConsumerWidget {
 
     final dashboard = ref.watch(dashboardProvider).value;
     final friendsAsync = ref.watch(friendsProvider);
+    final friendRequestsAsync = ref.watch(friendRequestsProvider);
     final listsAsync = ref.watch(mySharedListsProvider);
-    final favoriteGenre =
-        dashboard == null || dashboard.genres.isEmpty
-            ? null
-            : dashboard.genres.first.genre;
-
     return Scaffold(
       backgroundColor: palette.background,
       body: SafeArea(
         bottom: false,
         child: ListView(
           physics: const BouncingScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 110),
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
           children: [
             Row(
               children: [
-                const ShowFlixLogo(fontSize: 24),
-                const Spacer(),
+                SurfaceIconButton(
+                  icon: Icons.arrow_back_rounded,
+                  tooltip: 'Retour à la liste',
+                  onPressed: () => context.go('/accueil'),
+                ),
+                Expanded(
+                  child: Text(
+                    'Profil',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.anton(
+                      fontSize: 16,
+                      color: palette.onSurface,
+                    ),
+                  ),
+                ),
                 SurfaceIconButton(
                   icon: Icons.settings_outlined,
                   tooltip: 'Réglages',
@@ -7443,138 +9477,186 @@ class ProfileScreen extends ConsumerWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 12),
             Center(
               child: Column(
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(3),
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: BrandColors.gradient,
-                    ),
-                    child: Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: palette.background,
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: palette.primary,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: AvatarView(
+                          avatar: user.avatar,
+                          fallbackText: user.pseudo,
+                          size: 84,
+                          radius: 12,
+                        ),
                       ),
-                      child: AvatarView(
-                        avatar: user.avatar,
-                        fallbackText: user.pseudo,
-                        size: 92,
-                        radius: 46,
+                      Positioned(
+                        right: -5,
+                        bottom: -5,
+                        child: Material(
+                          color: palette.secondary,
+                          shape: const CircleBorder(),
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () =>
+                                context.push('/avatar?source=settings'),
+                            child: const SizedBox(
+                              width: 28,
+                              height: 28,
+                              child: Icon(
+                                Icons.edit_rounded,
+                                size: 14,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
+                    ],
                   ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 8),
                   Text(
                     user.pseudo,
                     textAlign: TextAlign.center,
                     style: GoogleFonts.anton(
-                      fontSize: 30,
+                      fontSize: 20,
                       height: 1.05,
                       color: palette.onSurface,
                     ),
                   ),
-                  const SizedBox(height: 4),
                   Text(
-                    user.memberSinceLabel,
+                    '@${user.pseudo} · ${user.memberSinceLabel}',
                     style: GoogleFonts.oswald(
-                      fontSize: 12,
+                      fontSize: 11,
                       color: palette.onSurfaceVariant,
                     ),
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 6),
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 26),
+                    padding: const EdgeInsets.symmetric(horizontal: 18),
                     child: Text(
                       user.bio.trim().isEmpty
                           ? 'Ajoutez une bio pour présenter vos goûts cinéma.'
                           : user.bio,
                       textAlign: TextAlign.center,
                       style: GoogleFonts.oswald(
-                        fontSize: 13,
-                        height: 1.45,
+                        fontSize: 11.5,
+                        height: 1.35,
                         color: user.bio.trim().isEmpty
                             ? palette.outline
                             : palette.onSurfaceVariant,
                       ),
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: 190,
-                    child: SecondaryActionButton(
-                      label: 'Modifier le profil',
-                      icon: Icons.edit_outlined,
-                      height: 42,
-                      onPressed: () => context.push('/profil/modifier'),
-                    ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: PrimaryActionButton(
+                          label: 'Avatar',
+                          icon: Icons.photo_camera_outlined,
+                          height: 40,
+                          onPressed: () =>
+                              context.push('/avatar?source=settings'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: SecondaryActionButton(
+                          label: 'Partager',
+                          icon: Icons.ios_share_rounded,
+                          height: 40,
+                          onPressed: () => showShareListsSheet(context, ref),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 24),
-            Container(
-              decoration: BoxDecoration(
-                color: palette.surfaceLowest,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: palette.outlineVariant),
-              ),
-              child: Row(
-                children: [
-                  _ProfileStat(
-                    value: '${dashboard?.seenCount ?? 0}',
-                    label: 'Vus',
-                  ),
-                  _divider(palette),
-                  _ProfileStat(
-                    value: '${dashboard?.toSeeCount ?? 0}',
-                    label: 'À voir',
-                  ),
-                  _divider(palette),
-                  _ProfileStat(
-                    value: dashboard?.averageNote == null
-                        ? '—'
-                        : formatNote(dashboard!.averageNote),
-                    label: 'Note moy.',
-                  ),
-                  _divider(palette),
-                  _ProfileStat(
-                    value: '${dashboard?.totalCount ?? 0}',
-                    label: 'Titres',
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             Row(
               children: [
-                Expanded(
-                  child: _MiniInfoCard(
-                    icon: Icons.local_fire_department_outlined,
-                    label: 'Genre favori',
-                    value: favoriteGenre ?? 'À découvrir',
-                    accent: palette.secondary,
-                  ),
+                _ProfileStat(
+                  value: '${dashboard?.totalCount ?? 0}',
+                  label: 'Titres',
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _MiniInfoCard(
-                    icon: Icons.schedule_rounded,
-                    label: 'Temps visionné',
-                    value: dashboard == null
-                        ? '—'
-                        : formatTotalDuration(dashboard.watchedMinutes),
-                    accent: palette.primary,
-                  ),
+                const SizedBox(width: 8),
+                _ProfileStat(
+                  value: dashboard?.averageNote == null
+                      ? '—'
+                      : formatNote(dashboard!.averageNote),
+                  label: 'Moyenne',
+                  accent: palette.star,
+                  suffix: Icons.star_rounded,
+                ),
+                const SizedBox(width: 8),
+                _ProfileStat(
+                  value: '${friendsAsync.value?.length ?? 0}',
+                  label: 'Amis',
                 ),
               ],
             ),
             SectionHeader(
-              title: 'Mes amis',
+              title: 'Genres préférés',
+              padding: const EdgeInsets.only(top: 14, bottom: 8),
+            ),
+            if (dashboard == null || dashboard.genres.isEmpty)
+              Text(
+                'Vos genres préférés apparaîtront après vos premiers titres.',
+                style: GoogleFonts.oswald(
+                  fontSize: 11.5,
+                  color: palette.onSurfaceVariant,
+                ),
+              )
+            else
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final width = (constraints.maxWidth - 8) / 2;
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      for (final genre in dashboard.genres.take(4))
+                        SizedBox(
+                          width: width,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.check_box_rounded,
+                                size: 15,
+                                color: palette.primary,
+                              ),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  genre.genre,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: GoogleFonts.oswald(
+                                    fontSize: 11.5,
+                                    color: palette.onSurface,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            SectionHeader(
+              title: 'Amis',
               trailing: 'Ajouter',
+              padding: const EdgeInsets.only(top: 12, bottom: 8),
               onTrailingTap: () => showAddFriendSheet(context, ref),
             ),
             friendsAsync.when(
@@ -7591,30 +9673,108 @@ class ProfileScreen extends ConsumerWidget {
                   return _InlineEmpty(
                     icon: Icons.people_outline_rounded,
                     text:
-                        'Aucun ami pour l’instant. Ajoutez un autre profil local '
-                        'pour partager vos listes.',
+                        'Aucun ami pour l’instant. Envoyez une demande pour '
+                        'partager vos listes après acceptation.',
                     actionLabel: 'Ajouter un ami',
                     onAction: () => showAddFriendSheet(context, ref),
                   );
                 }
-                return SizedBox(
-                  height: 92,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    itemCount: friends.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 14),
-                    itemBuilder: (context, index) {
-                      final friend = friends[index];
-                      return _FriendBubble(friend: friend);
-                    },
-                  ),
+                return Column(
+                  children: [
+                    for (final friend in friends)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: _FriendBubble(friend: friend),
+                      ),
+                  ],
+                );
+              },
+            ),
+            friendRequestsAsync.when(
+              loading: () => const SizedBox.shrink(),
+              error: (_, __) => Text(
+                'Impossible de charger les demandes d’amitié.',
+                style: GoogleFonts.oswald(color: palette.error),
+              ),
+              data: (requests) {
+                if (requests.isEmpty) return const SizedBox.shrink();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SectionHeader(
+                      title: 'Demandes reçues',
+                      trailing: '${requests.length}',
+                      padding: const EdgeInsets.only(top: 12, bottom: 8),
+                    ),
+                    for (final requester in requests)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: palette.surfaceLow,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Row(
+                            children: [
+                              AvatarView(
+                                avatar: requester.avatar,
+                                fallbackText: requester.pseudo,
+                                size: 40,
+                                radius: 20,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  requester.pseudo,
+                                  style: GoogleFonts.oswald(
+                                    fontSize: 13,
+                                    color: palette.onSurface,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Refuser',
+                                onPressed: () async {
+                                  await ref
+                                      .read(friendRepositoryProvider)
+                                      .declineFriendRequest(
+                                        user.id!,
+                                        requester.id!,
+                                      );
+                                  ref.invalidate(friendRequestsProvider);
+                                  ref.invalidate(friendSuggestionsProvider);
+                                },
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                              IconButton(
+                                tooltip: 'Accepter',
+                                onPressed: () async {
+                                  await ref
+                                      .read(friendRepositoryProvider)
+                                      .acceptFriendRequest(
+                                        user.id!,
+                                        requester.id!,
+                                      );
+                                  ref.invalidate(friendRequestsProvider);
+                                  ref.invalidate(friendsProvider);
+                                  ref.invalidate(friendsCountProvider);
+                                  ref.invalidate(friendSuggestionsProvider);
+                                },
+                                icon: const Icon(Icons.check_rounded),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
                 );
               },
             ),
             SectionHeader(
               title: 'Listes partagées',
               trailing: 'Créer',
+              padding: const EdgeInsets.only(top: 12, bottom: 8),
               onTrailingTap: () => _createList(context, ref),
             ),
             listsAsync.when(
@@ -7667,14 +9827,6 @@ class ProfileScreen extends ConsumerWidget {
     );
   }
 
-  Widget _divider(AppPalette palette) {
-    return Container(
-      width: 1,
-      height: 38,
-      color: palette.outlineVariant,
-    );
-  }
-
   Future<void> _createList(BuildContext context, WidgetRef ref) async {
     final list = await showCreateSharedListDialog(context, ref);
     if (list == null || !context.mounted) return;
@@ -7687,26 +9839,45 @@ class ProfileScreen extends ConsumerWidget {
 }
 
 class _ProfileStat extends StatelessWidget {
-  const _ProfileStat({required this.value, required this.label});
+  const _ProfileStat({
+    required this.value,
+    required this.label,
+    this.accent,
+    this.suffix,
+  });
 
   final String value;
   final String label;
+  final Color? accent;
+  final IconData? suffix;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return Expanded(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+        decoration: BoxDecoration(
+          color: AppPalette.cardSurface(context),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: palette.outlineVariant),
+        ),
         child: Column(
           children: [
-            Text(
-              value,
-              style: GoogleFonts.anton(
-                fontSize: 20,
-                height: 1,
-                color: palette.onSurface,
-              ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  value,
+                  style: GoogleFonts.anton(
+                    fontSize: 18,
+                    height: 1,
+                    color: accent ?? palette.onSurface,
+                  ),
+                ),
+                if (suffix != null)
+                  Icon(suffix, size: 13, color: accent ?? palette.secondary),
+              ],
             ),
             const SizedBox(height: 4),
             Text(
@@ -7714,72 +9885,12 @@ class _ProfileStat extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: GoogleFonts.oswald(
-                fontSize: 10,
+                fontSize: 9.5,
                 color: palette.onSurfaceVariant,
               ),
             ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _MiniInfoCard extends StatelessWidget {
-  const _MiniInfoCard({
-    required this.icon,
-    required this.label,
-    required this.value,
-    required this.accent,
-  });
-
-  final IconData icon;
-  final String label;
-  final String value;
-  final Color accent;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: palette.surfaceLowest,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: palette.outlineVariant),
-      ),
-      child: Row(
-        children: [
-          Icon(icon, size: 19, color: accent),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.oswald(
-                    fontSize: 10,
-                    color: palette.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  value,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: GoogleFonts.oswald(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: palette.onSurface,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -7793,30 +9904,60 @@ class _FriendBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return GestureDetector(
-      onTap: () => context.push('/ami/${friend.id}'),
-      child: SizedBox(
-        width: 66,
-        child: Column(
-          children: [
-            AvatarView(
-              avatar: friend.avatar,
-              fallbackText: friend.pseudo,
-              size: 58,
-              radius: 29,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              friend.pseudo,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: GoogleFonts.oswald(
-                fontSize: 11,
-                color: palette.onSurface,
+    return Material(
+      color: palette.surfaceLowest,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => context.push('/ami/${friend.id}'),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: palette.outlineVariant),
+          ),
+          child: Row(
+            children: [
+              AvatarView(
+                avatar: friend.avatar,
+                fallbackText: friend.pseudo,
+                size: 38,
+                radius: 19,
               ),
-            ),
-          ],
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      friend.pseudo,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.oswald(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: palette.onSurface,
+                      ),
+                    ),
+                    Text(
+                      'Consulter son profil et ses listes',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: GoogleFonts.oswald(
+                        fontSize: 10,
+                        color: palette.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: palette.onSurfaceVariant,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -7966,13 +10107,8 @@ class _PrivacyNote extends StatelessWidget {
         ),
         const SizedBox(width: 5),
         Text(
-          isPublic
-              ? 'Collection visible par vos amis'
-              : 'Collection privée',
-          style: GoogleFonts.oswald(
-            fontSize: 10.5,
-            color: palette.outline,
-          ),
+          isPublic ? 'Collection visible par vos amis' : 'Collection privée',
+          style: GoogleFonts.oswald(fontSize: 10.5, color: palette.outline),
         ),
       ],
     );
@@ -7983,168 +10119,233 @@ Future<void> showAddFriendSheet(BuildContext context, WidgetRef ref) async {
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    builder: (sheetContext) {
-      return Consumer(
-        builder: (context, sheetRef, _) {
-          final palette = AppPalette.of(context);
-          final suggestionsAsync = sheetRef.watch(friendSuggestionsProvider);
-          return SafeArea(
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                20,
-                4,
-                20,
-                20 + MediaQuery.of(context).viewInsets.bottom,
+    builder: (_) => const _AddFriendSheet(),
+  );
+}
+
+class _AddFriendSheet extends ConsumerStatefulWidget {
+  const _AddFriendSheet();
+
+  @override
+  ConsumerState<_AddFriendSheet> createState() => _AddFriendSheetState();
+}
+
+class _AddFriendSheetState extends ConsumerState<_AddFriendSheet> {
+  final _searchController = TextEditingController();
+  Timer? _debounce;
+  String _searchQuery = '';
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _search(String value) {
+    _debounce?.cancel();
+    setState(() => _searchQuery = '');
+    final query = value.trim();
+    if (query.length < 2) return;
+    _debounce = Timer(const Duration(milliseconds: 350), () {
+      if (mounted) setState(() => _searchQuery = query);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final query = _searchQuery;
+    final results = query.length < 2
+        ? null
+        : ref.watch(friendSearchResultsProvider(query));
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final keyboardHeight = MediaQuery.viewInsetsOf(context).bottom;
+
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          8,
+          20,
+          16 + MediaQuery.of(context).viewInsets.bottom,
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: (screenHeight - keyboardHeight) * .78,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Ajouter un ami',
+                style: GoogleFonts.anton(
+                  fontSize: 24,
+                  color: palette.onSurface,
+                ),
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Ajouter un ami',
-                    style: GoogleFonts.anton(
-                      fontSize: 24,
-                      color: palette.onSurface,
-                    ),
+              const SizedBox(height: 4),
+              Text(
+                'Recherchez le pseudo d’un utilisateur ShowFlix.',
+                style: GoogleFonts.oswald(
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: palette.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _searchController,
+                autofocus: true,
+                textInputAction: TextInputAction.search,
+                onChanged: _search,
+                decoration: InputDecoration(
+                  labelText: 'Pseudo',
+                  hintText: 'Saisissez au moins 2 caractères',
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  suffixIcon: _searchController.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Effacer la recherche',
+                          onPressed: () {
+                            _searchController.clear();
+                            _search('');
+                          },
+                          icon: const Icon(Icons.close_rounded),
+                        ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'ShowFlix est 100 % local : vos amis sont les autres profils '
-                    'créés sur cet appareil.',
-                    style: GoogleFonts.oswald(
-                      fontSize: 12.5,
-                      height: 1.45,
-                      color: palette.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Flexible(
-                    child: suggestionsAsync.when(
-                      loading: () => const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 26),
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                      error: (_, __) => Text(
-                        'Impossible de charger les profils.',
-                        style: GoogleFonts.oswald(color: palette.error),
-                      ),
-                      data: (suggestions) {
-                        if (suggestions.isEmpty) {
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 22),
-                            child: Text(
-                              'Tous les profils de cet appareil sont déjà vos amis. '
-                              'Créez un nouveau profil depuis l’écran de connexion '
-                              'pour tester le partage.',
-                              style: GoogleFonts.oswald(
-                                fontSize: 13,
-                                height: 1.45,
-                                color: palette.onSurfaceVariant,
-                              ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: query.length < 2
+                    ? Center(
+                        child: Text(
+                          'La recherche fonctionne avec votre compte en ligne.',
+                          textAlign: TextAlign.center,
+                          style: GoogleFonts.oswald(
+                            fontSize: 12,
+                            color: palette.onSurfaceVariant,
+                          ),
+                        ),
+                      )
+                    : results!.when(
+                        loading: () =>
+                            const Center(child: CircularProgressIndicator()),
+                        error: (error, _) => Center(
+                          child: Text(
+                            'Recherche impossible. Vérifiez votre connexion '
+                            'Internet puis réessayez.',
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.oswald(
+                              fontSize: 13,
+                              color: palette.error,
                             ),
-                          );
-                        }
-                        return ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: suggestions.length,
-                          separatorBuilder: (_, __) =>
-                              const SizedBox(height: 8),
-                          itemBuilder: (context, index) {
-                            final profile = suggestions[index];
-                            return Container(
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: palette.surfaceLow,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Row(
-                                children: [
-                                  AvatarView(
-                                    avatar: profile.avatar,
-                                    fallbackText: profile.pseudo,
-                                    size: 42,
-                                    radius: 21,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          profile.pseudo,
-                                          style: GoogleFonts.oswald(
-                                            fontSize: 13.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: palette.onSurface,
-                                          ),
-                                        ),
-                                        Text(
-                                          profile.bio.trim().isEmpty
-                                              ? profile.memberSinceLabel
-                                              : profile.bio,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: GoogleFonts.oswald(
-                                            fontSize: 10.5,
-                                            color:
-                                                palette.onSurfaceVariant,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                  FilledButton(
-                                    onPressed: () async {
-                                      final me = sheetRef.read(authProvider);
-                                      if (me?.id == null ||
-                                          profile.id == null) {
-                                        return;
-                                      }
-                                      await sheetRef
-                                          .read(friendRepositoryProvider)
-                                          .addFriend(me!.id!, profile.id!);
-                                      sheetRef.invalidate(friendsProvider);
-                                      sheetRef.invalidate(
-                                        friendSuggestionsProvider,
-                                      );
-                                      sheetRef.invalidate(
-                                        friendProfileProvider,
-                                      );
-                                      sheetRef.invalidate(
-                                        friendsCountProvider,
-                                      );
-                                      if (sheetContext.mounted) {
-                                        AppSnackBar.show(
-                                          sheetContext,
-                                          '${profile.pseudo} ajouté à vos amis.',
-                                        );
-                                      }
-                                    },
-                                    style: FilledButton.styleFrom(
-                                      minimumSize: const Size(0, 36),
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                      ),
-                                    ),
-                                    child: const Text('Ajouter'),
-                                  ),
-                                ],
+                          ),
+                        ),
+                        data: (profiles) {
+                          if (profiles.isEmpty) {
+                            return Center(
+                              child: Text(
+                                'Aucun utilisateur disponible ne correspond à '
+                                '« $query ». Vérifiez le pseudo ou essayez un '
+                                'autre début.',
+                                textAlign: TextAlign.center,
+                                style: GoogleFonts.oswald(
+                                  fontSize: 13,
+                                  height: 1.45,
+                                  color: palette.onSurfaceVariant,
+                                ),
                               ),
                             );
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                ],
+                          }
+                          return ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: profiles.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (context, index) {
+                              final profile = profiles[index];
+                              return Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: palette.surfaceLow,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Row(
+                                  children: [
+                                    AvatarView(
+                                      avatar: profile.avatar,
+                                      fallbackText: profile.pseudo,
+                                      size: 42,
+                                      radius: 21,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        profile.pseudo,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: GoogleFonts.oswald(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: palette.onSurface,
+                                        ),
+                                      ),
+                                    ),
+                                    FilledButton(
+                                      onPressed: () => _sendRequest(profile),
+                                      style: FilledButton.styleFrom(
+                                        minimumSize: const Size(0, 40),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 14,
+                                        ),
+                                      ),
+                                      child: const Text('Demander'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          );
+                        },
+                      ),
               ),
-            ),
-          );
-        },
-      );
-    },
-  );
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _sendRequest(UserProfile profile) async {
+    final me = ref.read(authProvider);
+    final friendId = profile.id;
+    if (me?.id == null || friendId == null) return;
+    try {
+      await ref.read(friendRepositoryProvider).addFriend(me!.id!, friendId);
+      ref
+        ..invalidate(friendRequestsProvider)
+        ..invalidate(friendsProvider)
+        ..invalidate(friendSuggestionsProvider)
+        ..invalidate(friendProfileProvider)
+        ..invalidate(friendSearchResultsProvider(_searchQuery))
+        ..invalidate(friendsCountProvider);
+      if (mounted) {
+        AppSnackBar.show(
+          context,
+          'Demande enregistrée pour ${profile.pseudo}.',
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        AppSnackBar.show(context, 'Impossible d’envoyer la demande : $error');
+      }
+    }
+  }
 }
 ```
 
@@ -8167,7 +10368,6 @@ import '../../widgets/app_snackbar.dart';
 import '../../widgets/avatar_view.dart';
 import '../../widgets/confirm_dialog.dart';
 import '../../widgets/section_header.dart';
-import '../../widgets/showflix_logo.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -8185,107 +10385,126 @@ class SettingsScreen extends ConsumerWidget {
         bottom: false,
         child: ListView(
           physics: const BouncingScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 110),
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 110),
           children: [
             Row(
               children: [
-                const ShowFlixLogo(fontSize: 25),
-                const Spacer(),
-                Text(
-                  'RÉGLAGES',
-                  style: GoogleFonts.oswald(
-                    fontSize: 9.5,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.8,
-                    color: palette.onSurfaceVariant,
+                SurfaceIconButton(
+                  icon: Icons.arrow_back_rounded,
+                  tooltip: 'Retour au profil',
+                  onPressed: () => context.go('/profil'),
+                ),
+                Expanded(
+                  child: Text(
+                    'Paramètres',
+                    textAlign: TextAlign.center,
+                    style: GoogleFonts.anton(
+                      fontSize: 16,
+                      color: palette.onSurface,
+                    ),
                   ),
                 ),
+                const SizedBox(width: 40),
               ],
             ),
-            const SizedBox(height: 18),
-            Text(
-              'Réglages',
-              style: GoogleFonts.anton(
-                fontSize: 32,
-                height: 1.03,
-                color: palette.onSurface,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Personnalisez l’apparence et le comportement de ShowFlix.',
-              style: GoogleFonts.oswald(
-                fontSize: 13,
-                height: 1.45,
-                color: palette.onSurfaceVariant,
-              ),
-            ),
-            SectionHeader(title: 'Apparence'),
-            Row(
+            const SizedBox(height: 8),
+            _SettingsCard(
               children: [
-                Expanded(
-                  child: _ThemeChoice(
-                    label: 'Sombre',
-                    icon: Icons.dark_mode_outlined,
-                    selected: settings.isDark,
-                    onTap: () =>
-                        ref.read(settingsProvider.notifier).setDarkMode(true),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _ThemeChoice(
-                    label: 'Clair',
-                    icon: Icons.light_mode_outlined,
-                    selected: !settings.isDark,
-                    onTap: () =>
-                        ref.read(settingsProvider.notifier).setDarkMode(false),
+                InkWell(
+                  onTap: () => context.push('/profil/modifier'),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        AvatarView(
+                          avatar: user?.avatar,
+                          fallbackText: user?.pseudo ?? '?',
+                          size: 40,
+                          radius: 10,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            user?.pseudo ?? 'Profil',
+                            style: GoogleFonts.oswald(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: palette.onSurface,
+                            ),
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 19,
+                          color: palette.onSurfaceVariant,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
+            SectionHeader(
+              title: 'Apparence & lecture',
+              compact: true,
+              padding: const EdgeInsets.only(top: 10, bottom: 6),
+            ),
             _SettingsCard(
               children: [
                 _SwitchTile(
-                  icon: Icons.local_movies_outlined,
-                  title: 'Lecture automatique des bandes-annonces',
-                  subtitle:
-                      'Prépare la lecture des aperçus dans les fiches titres.',
+                  icon: Icons.dark_mode_outlined,
+                  title: 'Mode sombre',
+                  subtitle: 'Interface nuit profonde',
+                  value: settings.isDark,
+                  onChanged: (value) =>
+                      ref.read(settingsProvider.notifier).setDarkMode(value),
+                ),
+                Divider(color: palette.outlineVariant, height: 1),
+                _SwitchTile(
+                  icon: Icons.play_circle_outline_rounded,
+                  title: 'Lecture automatique',
+                  subtitle: 'Bandes-annonces dans les fiches',
                   value: settings.autoplayTrailers,
                   onChanged: (value) =>
                       ref.read(settingsProvider.notifier).setAutoplay(value),
                 ),
-                Divider(color: palette.outlineVariant, height: 1),
-                _SwitchTile(
-                  icon: Icons.notifications_none_rounded,
-                  title: 'Notifications',
-                  subtitle:
-                      'Rappels de vos titres en attente et nouveautés de vos amis.',
-                  value: settings.notificationsEnabled,
-                  onChanged: (value) =>
-                      ref.read(settingsProvider.notifier).setNotifications(value),
-                ),
               ],
             ),
-            SectionHeader(title: 'Confidentialité'),
+            SectionHeader(
+              title: 'Notifications & partage',
+              compact: true,
+              padding: const EdgeInsets.only(top: 10, bottom: 6),
+            ),
             _SettingsCard(
               children: [
                 _SwitchTile(
-                  icon: settings.isPublic
-                      ? Icons.public_rounded
-                      : Icons.lock_outline_rounded,
-                  title: 'Collection visible par mes amis',
-                  subtitle: settings.isPublic
-                      ? 'Les autres profils locaux peuvent voir vos titres et vos notes.'
-                      : 'Seules vos listes marquées comme partagées restent visibles.',
+                  icon: Icons.notifications_none_rounded,
+                  title: 'Rappels de sorties',
+                  subtitle: 'Nouveaux épisodes suivis',
+                  value: settings.notificationsEnabled,
+                  onChanged: (value) => ref
+                      .read(settingsProvider.notifier)
+                      .setNotifications(value),
+                ),
+                Divider(color: palette.outlineVariant, height: 1),
+                _SwitchTile(
+                  icon: Icons.visibility_outlined,
+                  title: 'Liste publique',
+                  subtitle: 'Accessible par vos amis',
                   value: settings.isPublic,
                   onChanged: (value) =>
                       ref.read(settingsProvider.notifier).setPublic(value),
                 ),
               ],
             ),
-            SectionHeader(title: 'Recherche TMDB'),
+            SectionHeader(
+              title: 'Recherche TMDB',
+              compact: true,
+              padding: const EdgeInsets.only(top: 10, bottom: 6),
+            ),
             _SettingsCard(
               children: [
                 _SettingsTile(
@@ -8293,8 +10512,8 @@ class SettingsScreen extends ConsumerWidget {
                   title: 'Clé API TMDB',
                   subtitle: tmdb.hasCredentials
                       ? (tmdb.isUsingManualKey
-                          ? 'Clé personnelle enregistrée sur cet appareil.'
-                          : 'Clé fournie au lancement de l’application.')
+                            ? 'Clé personnelle enregistrée sur cet appareil.'
+                            : 'Clé fournie au lancement de l’application.')
                       : 'Ajoutez une clé pour pré-remplir vos fiches automatiquement.',
                   trailing: Container(
                     padding: const EdgeInsets.symmetric(
@@ -8322,118 +10541,49 @@ class SettingsScreen extends ConsumerWidget {
                 ),
               ],
             ),
-            SectionHeader(title: 'Compte'),
+            SectionHeader(
+              title: 'Compte',
+              compact: true,
+              padding: const EdgeInsets.only(top: 10, bottom: 6),
+            ),
             _SettingsCard(
               children: [
-                InkWell(
-                  onTap: () => context.push('/profil/modifier'),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Row(
-                      children: [
-                        AvatarView(
-                          avatar: user?.avatar,
-                          fallbackText: user?.pseudo ?? '?',
-                          size: 44,
-                          radius: 22,
-                        ),
-                        const SizedBox(width: 11),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                user?.pseudo ?? 'Profil',
-                                style: GoogleFonts.oswald(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                  color: palette.onSurface,
-                                ),
-                              ),
-                              Text(
-                                user?.memberSinceLabel ?? '',
-                                style: GoogleFonts.oswald(
-                                  fontSize: 10.5,
-                                  color: palette.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 20,
-                          color: palette.outline,
-                        ),
-                      ],
-                    ),
-                  ),
+                _SettingsTile(
+                  icon: Icons.account_circle_outlined,
+                  title: 'Modifier l’avatar',
+                  subtitle: '',
+                  onTap: () => context.push('/avatar?source=settings'),
                 ),
                 Divider(color: palette.outlineVariant, height: 1),
                 _SettingsTile(
                   icon: Icons.insights_outlined,
                   title: 'Statistiques du compte',
-                  subtitle: 'Ancienneté, collection, temps de visionnage.',
+                  subtitle: '',
                   onTap: () => context.push('/profil/statistiques'),
                 ),
-                Divider(color: palette.outlineVariant, height: 1),
-                _SettingsTile(
-                  icon: Icons.folder_shared_outlined,
-                  title: 'Mes listes partagées',
-                  subtitle: 'Créer, consulter et importer des sélections.',
-                  onTap: () => context.push('/listes'),
-                ),
               ],
             ),
-            SectionHeader(title: 'À propos'),
-            _SettingsCard(
-              children: [
-                _SettingsTile(
-                  icon: Icons.movie_creation_outlined,
-                  title: 'ShowFlix',
-                  subtitle:
-                      'Votre cinémathèque personnelle, 100 % locale. Version 1.0.0.',
-                ),
-                Divider(color: palette.outlineVariant, height: 1),
-                _SettingsTile(
-                  icon: Icons.phonelink_lock_outlined,
-                  title: 'Données locales',
-                  subtitle:
-                      'Profils, titres, notes et listes sont stockés dans une base '
-                      'SQLite privée. Vider les données de l’app efface tout.',
-                ),
-              ],
-            ),
-            const SizedBox(height: 22),
+            const SizedBox(height: 12),
             SecondaryActionButton(
               label: 'Se déconnecter',
               icon: Icons.logout_rounded,
               onPressed: () => _logout(context, ref),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             SizedBox(
               width: double.infinity,
-              child: TextButton.icon(
+              height: 44,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: palette.errorContainer,
+                  foregroundColor: palette.onErrorContainer,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
                 onPressed: () => _deleteAccount(context, ref),
-                icon: Icon(
-                  Icons.delete_forever_outlined,
-                  size: 18,
-                  color: palette.error,
-                ),
-                label: Text(
-                  'Supprimer mon compte',
-                  style: TextStyle(color: palette.error),
-                ),
-              ),
-            ),
-            const SizedBox(height: 6),
-            Center(
-              child: Text(
-                'Toutes vos données restent sur cet appareil.',
-                style: GoogleFonts.oswald(
-                  fontSize: 10.5,
-                  color: palette.outline,
-                ),
+                icon: const Icon(Icons.delete_outline_rounded, size: 17),
+                label: const Text('Supprimer le compte'),
               ),
             ),
           ],
@@ -8478,63 +10628,6 @@ class SettingsScreen extends ConsumerWidget {
   }
 }
 
-class _ThemeChoice extends StatelessWidget {
-  const _ThemeChoice({
-    required this.label,
-    required this.icon,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final IconData icon;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = AppPalette.of(context);
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          decoration: BoxDecoration(
-            color: selected ? palette.secondaryContainer : palette.surfaceLowest,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected ? palette.secondary : palette.outlineVariant,
-              width: selected ? 1.6 : 1,
-            ),
-          ),
-          child: Column(
-            children: [
-              Icon(
-                icon,
-                size: 22,
-                color: selected ? palette.secondary : palette.onSurfaceVariant,
-              ),
-              const SizedBox(height: 7),
-              Text(
-                label,
-                style: GoogleFonts.oswald(
-                  fontSize: 13,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  color: selected
-                      ? palette.onSecondaryContainer
-                      : palette.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _SettingsCard extends StatelessWidget {
   const _SettingsCard({required this.children});
 
@@ -8545,7 +10638,7 @@ class _SettingsCard extends StatelessWidget {
     final palette = AppPalette.of(context);
     return Container(
       decoration: BoxDecoration(
-        color: palette.surfaceLowest,
+        color: AppPalette.cardSurface(context),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: palette.outlineVariant),
       ),
@@ -8576,7 +10669,7 @@ class _SwitchTile extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
       child: Row(
         children: [
-          Icon(icon, size: 19, color: palette.onSurfaceVariant),
+          Icon(icon, size: 19, color: palette.primary),
           const SizedBox(width: 11),
           Expanded(
             child: Column(
@@ -8590,22 +10683,23 @@ class _SwitchTile extends StatelessWidget {
                     color: palette.onSurface,
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: GoogleFonts.oswald(
-                    fontSize: 10.5,
-                    height: 1.35,
-                    color: palette.onSurfaceVariant,
-                  ),
-                ),
+                if (subtitle.isNotEmpty) ...[
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: GoogleFonts.oswald(
+                        fontSize: 10.5,
+                        height: 1.35,
+                        color: palette.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
               ],
             ),
           ),
-          Switch.adaptive(
-            value: value,
-            onChanged: onChanged,
-          ),
+          Switch.adaptive(value: value, onChanged: onChanged),
         ],
       ),
     );
@@ -8714,8 +10808,8 @@ class _TmdbKeyDialogState extends ConsumerState<_TmdbKeyDialog> {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    final hasBuildKey = ApiConfig.tmdbApiKey.isNotEmpty ||
-        ApiConfig.tmdbReadToken.isNotEmpty;
+    final hasBuildKey =
+        ApiConfig.tmdbApiKey.isNotEmpty || ApiConfig.tmdbReadToken.isNotEmpty;
     return AlertDialog(
       title: const Text('Clé API TMDB'),
       content: SingleChildScrollView(
@@ -8747,10 +10841,7 @@ class _TmdbKeyDialogState extends ConsumerState<_TmdbKeyDialog> {
               Text(
                 'Une clé de lancement est déjà configurée. Laisser vide pour '
                 'l’utiliser.',
-                style: GoogleFonts.oswald(
-                  fontSize: 11,
-                  color: palette.success,
-                ),
+                style: GoogleFonts.oswald(fontSize: 11, color: palette.success),
               ),
             ],
             const SizedBox(height: 16),
@@ -8872,10 +10963,7 @@ class _DeleteAccountDialogState extends ConsumerState<_DeleteAccountDialog> {
             const SizedBox(height: 8),
             Text(
               _error!,
-              style: GoogleFonts.oswald(
-                fontSize: 12,
-                color: palette.error,
-              ),
+              style: GoogleFonts.oswald(fontSize: 12, color: palette.error),
             ),
           ],
         ],
@@ -8934,7 +11022,6 @@ class MainShell extends ConsumerWidget {
     }
 
     return Scaffold(
-      extendBody: true,
       body: child,
       bottomNavigationBar: _ShowFlixBottomBar(
         selectedIndex: selected,
@@ -8972,7 +11059,7 @@ class _ShowFlixBottomBar extends StatelessWidget {
     final palette = AppPalette.of(context);
     return Container(
       decoration: BoxDecoration(
-        color: palette.surface,
+        color: AppPalette.cardSurface(context),
         border: Border(
           top: BorderSide(color: palette.outlineVariant.withValues(alpha: 0.7)),
         ),
@@ -9002,8 +11089,8 @@ class _ShowFlixBottomBar extends StatelessWidget {
                     onTap: () => onSelect(0),
                   ),
                   _NavItem(
-                    icon: Icons.insights_outlined,
-                    activeIcon: Icons.insights_rounded,
+                    icon: Icons.bar_chart_outlined,
+                    activeIcon: Icons.bar_chart_rounded,
                     label: 'Stats',
                     active: selectedIndex == 1,
                     onTap: () => onSelect(1),
@@ -9026,22 +11113,21 @@ class _ShowFlixBottomBar extends StatelessWidget {
                 ],
               ),
               Positioned(
-                top: -17,
+                top: -16,
                 child: Semantics(
                   button: true,
                   label: 'Ajouter un titre',
                   child: GestureDetector(
                     onTap: onAdd,
                     child: Container(
-                      width: 58,
-                      height: 58,
+                      width: 56,
+                      height: 56,
                       decoration: BoxDecoration(
-                        gradient: BrandColors.gradient,
+                        color: Theme.of(context).brightness == Brightness.dark
+                            ? palette.primaryContainer
+                            : palette.primary,
                         shape: BoxShape.circle,
-                        border: Border.all(
-                          color: palette.surface,
-                          width: 4,
-                        ),
+                        border: Border.all(color: palette.surface, width: 4),
                         boxShadow: [
                           BoxShadow(
                             color: BrandColors.purple.withValues(alpha: 0.38),
@@ -9050,10 +11136,12 @@ class _ShowFlixBottomBar extends StatelessWidget {
                           ),
                         ],
                       ),
-                      child: const Icon(
+                      child: Icon(
                         Icons.add_rounded,
-                        color: Colors.white,
-                        size: 30,
+                        size: 28,
+                        color: Theme.of(context).brightness == Brightness.dark
+                            ? palette.onPrimaryContainer
+                            : palette.onPrimary,
                       ),
                     ),
                   ),
@@ -9085,7 +11173,7 @@ class _NavItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    final color = active ? palette.primary : palette.onSurfaceVariant;
+    final color = active ? palette.onSurface : palette.onSurfaceVariant;
     return Expanded(
       child: InkWell(
         onTap: onTap,
@@ -9101,7 +11189,7 @@ class _NavItem extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: GoogleFonts.oswald(
-                fontSize: 9.5,
+                fontSize: 12,
                 fontWeight: active ? FontWeight.w600 : FontWeight.w400,
                 color: color,
               ),
@@ -9117,10 +11205,13 @@ class _NavItem extends StatelessWidget {
 ## `lib/screens/titles/titles_list_screen.dart`
 
 ```dart
+import 'dart:convert';
 import 'dart:math';
+import 'dart:ui' show FontFeature, ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:google_fonts/google_fonts.dart';
 
@@ -9132,7 +11223,6 @@ import '../../widgets/app_buttons.dart';
 import '../../widgets/app_snackbar.dart';
 import '../../widgets/confirm_dialog.dart';
 import '../../widgets/empty_state.dart';
-import '../../widgets/genre_selector.dart';
 import '../../widgets/poster_image.dart';
 import '../../widgets/shared_list_dialogs.dart';
 import '../../widgets/showflix_logo.dart';
@@ -9147,10 +11237,12 @@ class TitlesListScreen extends ConsumerStatefulWidget {
 
 class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
   final _searchController = TextEditingController();
+  final _scrollController = ScrollController();
 
   @override
   void dispose() {
     _searchController.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -9161,11 +11253,19 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
     final query = ref.watch(titreQueryProvider);
     final visibleAsync = ref.watch(visibleTitresProvider);
     final allTitles = titlesAsync.value ?? const <Titre>[];
-    final seenCount = ref.watch(seenCountProvider);
-    final toSeeCount = ref.watch(toSeeCountProvider);
+    final visibleCount = visibleAsync.value?.length ?? 0;
     final remaining = allTitles
         .where((titre) => !titre.vu)
         .fold<int>(0, (sum, titre) => sum + titre.duree);
+
+    ref.listen<int>(listRevealProvider, (previous, next) {
+      if (next == 0 || next == previous) return;
+      _searchController.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollController.hasClients) return;
+        _scrollController.jumpTo(0);
+      });
+    });
 
     return Scaffold(
       backgroundColor: palette.background,
@@ -9174,29 +11274,50 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
         child: RefreshIndicator(
           onRefresh: () => ref.read(titresProvider.notifier).refresh(),
           child: CustomScrollView(
+            controller: _scrollController,
             physics: const AlwaysScrollableScrollPhysics(
               parent: BouncingScrollPhysics(),
             ),
             slivers: [
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 18, 8),
+                  padding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
                   child: Row(
                     children: [
-                      const ShowFlixLogo(fontSize: 25),
-                      const Spacer(),
+                      const Expanded(
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: ShowFlixLogo(fontSize: 26),
+                          ),
+                        ),
+                      ),
                       Text(
-                        '${allTitles.length} titre${allTitles.length > 1 ? 's' : ''}',
+                        '$visibleCount titre${visibleCount > 1 ? 's' : ''}',
                         style: GoogleFonts.oswald(
-                          fontSize: 12.5,
+                          fontSize: 14,
+                          height: 20 / 14,
                           color: palette.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
                       const SizedBox(width: 10),
                       SurfaceIconButton(
-                        icon: Icons.share_outlined,
+                        icon: Icons.share_rounded,
                         tooltip: 'Partager ma liste',
-                        onPressed: () => showShareListsSheet(context, ref),
+                        onPressed: () => _openShareDialog(allTitles),
+                      ),
+                      const SizedBox(width: 8),
+                      SurfaceIconButton(
+                        icon: Icons.bar_chart_rounded,
+                        tooltip: 'Tableau de bord et statistiques',
+                        foreground:
+                            Theme.of(context).brightness == Brightness.light
+                            ? palette.primary
+                            : palette.onSurface,
+                        onPressed: () => context.go('/stats'),
                       ),
                     ],
                   ),
@@ -9205,8 +11326,6 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
               SliverToBoxAdapter(
                 child: _StatusTabs(
                   seen: query.seen,
-                  toSeeCount: toSeeCount,
-                  seenCount: seenCount,
                   onChanged: (seen) {
                     ref.read(titreQueryProvider.notifier).setSeen(seen);
                   },
@@ -9214,7 +11333,7 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
               ),
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
+                  padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
                   child: Column(
                     children: [
                       _RouletteBanner(
@@ -9225,31 +11344,17 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
                       _SearchRow(
                         controller: _searchController,
                         query: query,
+                        sort: query.sort,
+                        genre: query.genres.isEmpty ? null : query.genres.first,
                         onSearch: (value) => ref
                             .read(titreQueryProvider.notifier)
                             .setSearch(value),
-                        onSort: () => _openSortSheet(query.sort),
-                        onFilter: () => _openFilterSheet(),
+                        onSort: (sort) =>
+                            ref.read(titreQueryProvider.notifier).setSort(sort),
+                        onFilter: (genre) => ref
+                            .read(titreQueryProvider.notifier)
+                            .setGenres(genre.isEmpty ? const {} : {genre}),
                       ),
-                      if (query.genres.isNotEmpty || query.search.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 10),
-                          child: _ActiveFilters(
-                            query: query,
-                            onClearSearch: () {
-                              _searchController.clear();
-                              ref
-                                  .read(titreQueryProvider.notifier)
-                                  .setSearch('');
-                            },
-                            onRemoveGenre: (genre) => ref
-                                .read(titreQueryProvider.notifier)
-                                .toggleGenre(genre),
-                            onClearGenres: () => ref
-                                .read(titreQueryProvider.notifier)
-                                .clearGenres(),
-                          ),
-                        ),
                     ],
                   ),
                 ),
@@ -9258,9 +11363,8 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
                 titlesAsync: titlesAsync,
                 visibleAsync: visibleAsync,
                 allTitles: allTitles,
-                query: query,
               ),
-              const SliverToBoxAdapter(child: SizedBox(height: 108)),
+              const SliverToBoxAdapter(child: SizedBox(height: 84)),
             ],
           ),
         ),
@@ -9272,18 +11376,17 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
     required AsyncValue<List<Titre>> titlesAsync,
     required AsyncValue<List<Titre>> visibleAsync,
     required List<Titre> allTitles,
-    required TitreQuery query,
   }) {
     if (titlesAsync.isLoading && allTitles.isEmpty) {
       return [
         SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 0),
+          padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
           sliver: SliverGrid(
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: 2,
               crossAxisSpacing: 12,
-              mainAxisSpacing: 12,
-              childAspectRatio: 0.58,
+              mainAxisSpacing: 16,
+              childAspectRatio: 0.92,
             ),
             delegate: SliverChildBuilderDelegate(
               (_, __) => const _SkeletonCard(),
@@ -9312,74 +11415,13 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
 
     final visible = visibleAsync.value ?? const <Titre>[];
     if (visible.isEmpty) {
-      if (allTitles.isEmpty) {
-        return [
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: EmptyState(
-              icon: Icons.movie_creation_outlined,
-              title: 'Votre collection commence ici',
-              message:
-                  'Ajoutez votre premier film ou votre première série pour '
-                  'garder une trace de ce que vous voulez voir.',
-              actionLabel: 'Ajouter un titre',
-              onAction: () => context.push('/titre/ajouter'),
-            ),
-          ),
-        ];
-      }
-
-      if (query.search.trim().isNotEmpty) {
-        return [
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: EmptyState(
-              icon: Icons.search_off_rounded,
-              title: 'Aucun résultat',
-              message:
-                  'Aucun titre ne correspond à « ${query.search.trim()} ».',
-              actionLabel: 'Effacer la recherche',
-              actionIcon: Icons.close_rounded,
-              onAction: () {
-                _searchController.clear();
-                ref.read(titreQueryProvider.notifier).setSearch('');
-              },
-            ),
-          ),
-        ];
-      }
-
-      if (query.genres.isNotEmpty) {
-        return [
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: EmptyState(
-              icon: Icons.tune_rounded,
-              title: 'Aucun titre pour ces genres',
-              message:
-                  'Essayez d’élargir votre sélection ou de retirer un filtre.',
-              actionLabel: 'Réinitialiser les filtres',
-              actionIcon: Icons.restart_alt_rounded,
-              onAction: () =>
-                  ref.read(titreQueryProvider.notifier).clearGenres(),
-            ),
-          ),
-        ];
-      }
-
       return [
-        SliverFillRemaining(
-          hasScrollBody: false,
-          child: EmptyState(
-            icon: query.seen
-                ? Icons.done_all_rounded
-                : Icons.bookmark_border_rounded,
-            title: query.seen ? 'Aucun titre déjà vu' : 'Aucun titre à voir',
-            message: query.seen
-                ? 'Marquez un titre comme vu depuis sa fiche pour le retrouver ici.'
-                : 'Ajoutez un film ou une série à votre liste « À voir ».',
-            actionLabel: 'Ajouter un titre',
-            onAction: () => context.push('/titre/ajouter'),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
+          sliver: SliverToBoxAdapter(
+            child: _EmptyResults(
+              message: 'Aucun titre dans ce genre pour le moment.',
+            ),
           ),
         ),
       ];
@@ -9387,105 +11429,30 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
 
     return [
       SliverPadding(
-        padding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+        padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
         sliver: SliverGrid(
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 2,
             crossAxisSpacing: 12,
-            mainAxisSpacing: 14,
-            childAspectRatio: 0.58,
+            mainAxisSpacing: 12,
+            childAspectRatio: 0.88,
           ),
-          delegate: SliverChildBuilderDelegate(
-            (context, index) {
-              final titre = visible[index];
-              return TitreCard(
-                titre: titre,
-                hero: titre.id != null,
-                onTap: () {
-                  if (titre.id != null) {
-                    context.push('/titre/${titre.id}');
-                  }
-                },
-                onLongPress: () => _openQuickActions(titre),
-              );
-            },
-            childCount: visible.length,
-          ),
+          delegate: SliverChildBuilderDelegate((context, index) {
+            final titre = visible[index];
+            return TitreCard(
+              titre: titre,
+              hero: titre.id != null,
+              onTap: () {
+                if (titre.id != null) {
+                  context.push('/titre/${titre.id}');
+                }
+              },
+              onLongPress: () => _openQuickActions(titre),
+            );
+          }, childCount: visible.length),
         ),
       ),
     ];
-  }
-
-  Future<void> _openSortSheet(TitreSort current) async {
-    final result = await showModalBottomSheet<TitreSort>(
-      context: context,
-      builder: (sheetContext) {
-        final palette = AppPalette.of(sheetContext);
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Trier la liste',
-                  style: GoogleFonts.anton(
-                    fontSize: 24,
-                    color: palette.onSurface,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                for (final sort in TitreSort.values)
-                  ListTile(
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                    leading: Icon(
-                      sort == current
-                          ? Icons.radio_button_checked_rounded
-                          : Icons.radio_button_unchecked_rounded,
-                      color: sort == current
-                          ? palette.secondary
-                          : palette.outline,
-                      size: 20,
-                    ),
-                    title: Text(
-                      sort.label,
-                      style: GoogleFonts.oswald(
-                        fontSize: 15,
-                        color: palette.onSurface,
-                      ),
-                    ),
-                    onTap: () => Navigator.of(sheetContext).pop(sort),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-    if (result != null) {
-      ref.read(titreQueryProvider.notifier).setSort(result);
-    }
-  }
-
-  Future<void> _openFilterSheet() async {
-    final titles = ref.read(titresProvider).value ?? const <Titre>[];
-    final genres = ref.read(allGenresProvider);
-    final counts = <String, int>{};
-    for (final titre in titles) {
-      for (final genre in titre.genres) {
-        counts[genre] = (counts[genre] ?? 0) + 1;
-      }
-    }
-    final result = await showGenreFilterSheet(
-      context,
-      genres: genres,
-      counts: counts,
-      selected: ref.read(titreQueryProvider).genres,
-    );
-    if (result != null) {
-      ref.read(titreQueryProvider.notifier).setGenres(result);
-    }
   }
 
   Future<void> _pickRandom(List<Titre> titles) async {
@@ -9498,78 +11465,35 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
       );
       return;
     }
-    final titre = pool[Random().nextInt(pool.length)];
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) {
-        final palette = AppPalette.of(dialogContext);
-        return Dialog(
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              AspectRatio(
-                aspectRatio: 16 / 9,
-                child: PosterImage(path: titre.imagePath, title: titre.nom),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 18),
-                child: Column(
-                  children: [
-                    Text(
-                      'Ce soir, on regarde…',
-                      style: GoogleFonts.oswald(
-                        fontSize: 12,
-                        letterSpacing: 0.4,
-                        color: palette.secondary,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      titre.nom,
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.anton(
-                        fontSize: 25,
-                        height: 1.1,
-                        color: palette.onSurface,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      titre.subtitle,
-                      textAlign: TextAlign.center,
-                      style: GoogleFonts.oswald(
-                        fontSize: 13,
-                        color: palette.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    SizedBox(
-                      width: double.infinity,
-                      child: PrimaryActionButton(
-                        label: 'Voir la fiche',
-                        icon: Icons.arrow_forward_rounded,
-                        onPressed: () {
-                          Navigator.of(dialogContext).pop();
-                          if (titre.id != null) {
-                            context.push('/titre/${titre.id}');
-                          }
-                        },
-                        height: 46,
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: () => Navigator.of(dialogContext).pop(),
-                      child: const Text('Pas ce soir'),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        );
-      },
+    final selected = await _showBlurredModal<Titre>(
+      context,
+      label: 'Suggestion de ce soir',
+      child: _RouletteDialog(
+        titles: pool,
+        onOpenTitle: (titre) =>
+            Navigator.of(context, rootNavigator: true).pop(titre),
+      ),
     );
+    if (!mounted || selected?.id == null) return;
+    final titleId = selected!.id!;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    context.push('/titre/$titleId');
+  }
+
+  Future<void> _openShareDialog(List<Titre> titles) {
+    return _showBlurredModal<void>(
+      context,
+      label: 'Partager ma liste',
+      child: _ShareListDialog(titles: titles),
+    );
+  }
+
+  /// Empile une page seulement une fois la feuille/bottom sheet refermée.
+  void _openAfterSheetClose(String location) {
+    Future<void>.delayed(const Duration(milliseconds: 260), () {
+      if (mounted) context.push(location);
+    });
   }
 
   Future<void> _openQuickActions(Titre titre) async {
@@ -9610,7 +11534,7 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     if (titre.id != null) {
-                      context.push('/titre/${titre.id}');
+                      _openAfterSheetClose('/titre/${titre.id}');
                     }
                   },
                 ),
@@ -9623,7 +11547,7 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     if (titre.id != null) {
-                      context.push('/titre/${titre.id}/modifier');
+                      _openAfterSheetClose('/titre/${titre.id}/modifier');
                     }
                   },
                 ),
@@ -9650,11 +11574,18 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
                   title: const Text('Ajouter à une liste partagée'),
                   onTap: () {
                     Navigator.of(sheetContext).pop();
-                    showAddToSharedListSheet(context, ref, titre);
+                    Future<void>.delayed(const Duration(milliseconds: 260), () {
+                      if (mounted) {
+                        showAddToSharedListSheet(context, ref, titre);
+                      }
+                    });
                   },
                 ),
                 ListTile(
-                  leading: Icon(Icons.delete_outline_rounded, color: palette.error),
+                  leading: Icon(
+                    Icons.delete_outline_rounded,
+                    color: palette.error,
+                  ),
                   title: Text(
                     'Supprimer',
                     style: TextStyle(color: palette.error),
@@ -9688,17 +11619,558 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
   }
 }
 
-class _StatusTabs extends StatelessWidget {
-  const _StatusTabs({
-    required this.seen,
-    required this.toSeeCount,
-    required this.seenCount,
-    required this.onChanged,
+Future<T?> _showBlurredModal<T>(
+  BuildContext context, {
+  required String label,
+  required Widget child,
+}) {
+  final palette = AppPalette.of(context);
+  return showGeneralDialog<T>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: label,
+    barrierColor: Colors.transparent,
+    transitionDuration: const Duration(milliseconds: 200),
+    pageBuilder: (dialogContext, animation, secondaryAnimation) {
+      return Semantics(
+        scopesRoute: true,
+        namesRoute: true,
+        explicitChildNodes: true,
+        label: label,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: () => Navigator.of(dialogContext).maybePop(),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
+                  child: ColoredBox(
+                    color: palette.surface.withValues(alpha: 0.82),
+                  ),
+                ),
+              ),
+            ),
+            Center(
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 384),
+                    child: child,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    },
+    transitionBuilder: (context, animation, secondaryAnimation, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+      );
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.96, end: 1).animate(curved),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
+class _RouletteDialog extends StatefulWidget {
+  const _RouletteDialog({required this.titles, required this.onOpenTitle});
+
+  final List<Titre> titles;
+  final ValueChanged<Titre> onOpenTitle;
+
+  @override
+  State<_RouletteDialog> createState() => _RouletteDialogState();
+}
+
+class _RouletteDialogState extends State<_RouletteDialog> {
+  final _random = Random();
+  late Titre _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = widget.titles[_random.nextInt(widget.titles.length)];
+  }
+
+  void _reroll() {
+    setState(() {
+      _selected = widget.titles[_random.nextInt(widget.titles.length)];
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final actionColor = isDark ? palette.primaryContainer : palette.primary;
+    final actionForeground = isDark
+        ? palette.onPrimaryContainer
+        : palette.onPrimary;
+
+    return Material(
+      color: AppPalette.cardSurface(context),
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: palette.outlineVariant),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AspectRatio(
+            aspectRatio: 4 / 3,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                PosterImage(path: _selected.imagePath, title: _selected.nom),
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  child: _RouletteTypeBadge(
+                    label: _selected.badgeLabel,
+                    palette: palette,
+                  ),
+                ),
+                Positioned(
+                  top: 12,
+                  right: 12,
+                  child: Tooltip(
+                    message: 'Fermer la suggestion',
+                    child: Material(
+                      color: palette.surface.withValues(alpha: 0.9),
+                      shape: const CircleBorder(),
+                      child: InkWell(
+                        customBorder: const CircleBorder(),
+                        onTap: () => Navigator.of(context).pop(),
+                        child: const SizedBox(
+                          width: 36,
+                          height: 36,
+                          child: Icon(Icons.close_rounded, size: 20),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Suggestion de ce soir',
+                  style: GoogleFonts.oswald(
+                    fontSize: 12,
+                    height: 16 / 12,
+                    fontWeight: FontWeight.w600,
+                    color: isDark ? palette.secondary : palette.primary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _selected.nom,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.anton(
+                    fontSize: 20,
+                    height: 24 / 20,
+                    color: palette.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${_selected.genreLabel} · ${_selected.annee} · '
+                  '${_selected.durationLabel} · ${_selected.plateforme}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: GoogleFonts.oswald(
+                    fontSize: 14,
+                    height: 20 / 14,
+                    color: palette.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: SizedBox(
+                        height: 44,
+                        child: OutlinedButton.icon(
+                          onPressed: _reroll,
+                          icon: const Icon(Icons.casino, size: 18),
+                          label: const Text('Relancer'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: palette.onSurface,
+                            backgroundColor: palette.surfaceLow,
+                            side: BorderSide(color: palette.outlineVariant),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: GoogleFonts.oswald(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SizedBox(
+                        height: 44,
+                        child: FilledButton(
+                          onPressed: () => widget.onOpenTitle(_selected),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: actionColor,
+                            foregroundColor: actionForeground,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            textStyle: GoogleFonts.oswald(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          child: const Text('Voir la fiche'),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RouletteTypeBadge extends StatelessWidget {
+  const _RouletteTypeBadge({required this.label, required this.palette});
+
+  final String label;
+  final AppPalette palette;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: palette.surface.withValues(alpha: 0.9),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: GoogleFonts.oswald(
+          fontSize: 12,
+          height: 16 / 12,
+          fontWeight: FontWeight.w600,
+          color: palette.onSurface,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+}
+
+class _ShareListDialog extends StatefulWidget {
+  const _ShareListDialog({required this.titles});
+
+  final List<Titre> titles;
+
+  @override
+  State<_ShareListDialog> createState() => _ShareListDialogState();
+}
+
+class _ShareListDialogState extends State<_ShareListDialog> {
+  String _scope = 'all';
+  bool _copied = false;
+  late final TextEditingController _linkController;
+
+  @override
+  void initState() {
+    super.initState();
+    _linkController = TextEditingController(text: _shareLink);
+  }
+
+  @override
+  void dispose() {
+    _linkController.dispose();
+    super.dispose();
+  }
+
+  List<Titre> get _includedTitles {
+    if (_scope == 'a-voir') {
+      return widget.titles.where((titre) => !titre.vu).toList();
+    }
+    if (_scope == 'deja-vu') {
+      return widget.titles.where((titre) => titre.vu).toList();
+    }
+    return widget.titles;
+  }
+
+  String get _shareLink {
+    final payload = _includedTitles
+        .map(
+          (titre) => {
+            'id': titre.id,
+            'title': titre.nom,
+            'status': titre.vu ? 'deja-vu' : 'a-voir',
+            'rating': titre.note ?? 0,
+          },
+        )
+        .toList();
+    final encoded = base64Url
+        .encode(utf8.encode(jsonEncode(payload)))
+        .replaceAll('=', '');
+    final code = encoded.substring(0, min(24, encoded.length));
+    return 'https://showflix.app/liste?scope=$_scope&code=$code';
+  }
+
+  Future<void> _copyLink() async {
+    try {
+      await Clipboard.setData(ClipboardData(text: _shareLink));
+      if (!mounted) return;
+      setState(() => _copied = true);
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (mounted) setState(() => _copied = false);
+    } catch (_) {
+      if (!mounted) return;
+      AppSnackBar.show(context, 'Impossible de copier le lien.', error: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Material(
+      color: AppPalette.cardSurface(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: palette.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Partager ma liste',
+                    style: GoogleFonts.anton(
+                      fontSize: 20,
+                      height: 24 / 20,
+                      color: palette.onSurface,
+                    ),
+                  ),
+                ),
+                Tooltip(
+                  message: 'Fermer le partage',
+                  child: Material(
+                    color: palette.surfaceLow,
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () => Navigator.of(context).pop(),
+                      child: const SizedBox(
+                        width: 36,
+                        height: 36,
+                        child: Icon(Icons.close_rounded, size: 20),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Choisissez les titres à inclure dans votre lien de partage pour vos amis.',
+              style: GoogleFonts.oswald(
+                fontSize: 14,
+                height: 20 / 14,
+                color: palette.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                for (final (index, option) in const [
+                  (0, ('all', 'Tout')),
+                  (1, ('a-voir', 'À voir')),
+                  (2, ('deja-vu', 'Déjà vus')),
+                ]) ...[
+                  if (index > 0) const SizedBox(width: 4),
+                  Expanded(
+                    child: _ShareScopeButton(
+                      label: option.$2,
+                      selected: _scope == option.$1,
+                      onTap: () {
+                        setState(() => _scope = option.$1);
+                        _linkController.text = _shareLink;
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Lien de partage',
+                  style: GoogleFonts.oswald(
+                    fontSize: 12,
+                    height: 16 / 12,
+                    fontWeight: FontWeight.w600,
+                    color: palette.onSurfaceVariant,
+                  ),
+                ),
+                Text(
+                  '${_includedTitles.length} titre${_includedTitles.length > 1 ? 's' : ''}',
+                  style: GoogleFonts.oswald(
+                    fontSize: 12,
+                    height: 16 / 12,
+                    fontWeight: FontWeight.w600,
+                    color: palette.onSurface,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            SizedBox(
+              height: 44,
+              child: TextField(
+                readOnly: true,
+                controller: _linkController,
+                style: GoogleFonts.oswald(
+                  fontSize: 14,
+                  height: 20 / 14,
+                  fontWeight: FontWeight.w500,
+                  color: palette.onSurface,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: palette.surfaceLow,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(3),
+                    borderSide: BorderSide(color: palette.outlineVariant),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(3),
+                    borderSide: BorderSide(color: palette.outlineVariant),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 44,
+              child: FilledButton.icon(
+                onPressed: _copyLink,
+                icon: Icon(
+                  _copied ? Icons.check_rounded : Icons.content_copy_rounded,
+                  size: 18,
+                ),
+                label: Text(_copied ? 'Lien copié !' : 'Copier le lien'),
+                style: FilledButton.styleFrom(
+                  backgroundColor:
+                      Theme.of(context).brightness == Brightness.dark
+                      ? palette.primaryContainer
+                      : palette.primary,
+                  foregroundColor:
+                      Theme.of(context).brightness == Brightness.dark
+                      ? palette.onPrimaryContainer
+                      : palette.onPrimary,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  textStyle: GoogleFonts.oswald(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ShareScopeButton extends StatelessWidget {
+  const _ShareScopeButton({
+    required this.label,
+    required this.selected,
+    required this.onTap,
   });
 
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return SizedBox(
+      height: 40,
+      child: Material(
+        color: selected ? palette.secondary : palette.surfaceLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(3),
+          side: selected
+              ? BorderSide.none
+              : BorderSide(color: palette.outlineVariant),
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(3),
+          onTap: onTap,
+          child: Center(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: GoogleFonts.oswald(
+                fontSize: 12,
+                height: 16 / 12,
+                fontWeight: FontWeight.w600,
+                color: selected ? palette.onSecondary : palette.onSurface,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StatusTabs extends StatelessWidget {
+  const _StatusTabs({required this.seen, required this.onChanged});
+
   final bool seen;
-  final int toSeeCount;
-  final int seenCount;
   final ValueChanged<bool> onChanged;
 
   @override
@@ -9706,24 +12178,20 @@ class _StatusTabs extends StatelessWidget {
     final palette = AppPalette.of(context);
     return Container(
       decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: palette.outlineVariant),
-        ),
+        border: Border(bottom: BorderSide(color: palette.outlineVariant)),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      padding: const EdgeInsets.symmetric(horizontal: 24),
       child: Row(
         children: [
           _TabButton(
             label: 'À voir',
-            count: toSeeCount,
             icon: Icons.bookmark_border_rounded,
             active: !seen,
             onTap: () => onChanged(false),
           ),
-          const SizedBox(width: 22),
+          const SizedBox(width: 24),
           _TabButton(
             label: 'Déjà vus',
-            count: seenCount,
             icon: Icons.done_all_rounded,
             active: seen,
             onTap: () => onChanged(true),
@@ -9737,14 +12205,12 @@ class _StatusTabs extends StatelessWidget {
 class _TabButton extends StatelessWidget {
   const _TabButton({
     required this.label,
-    required this.count,
     required this.icon,
     required this.active,
     required this.onTap,
   });
 
   final String label;
-  final int count;
   final IconData icon;
   final bool active;
   final VoidCallback onTap;
@@ -9757,7 +12223,7 @@ class _TabButton extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 13),
+          padding: const EdgeInsets.symmetric(vertical: 12),
           decoration: BoxDecoration(
             border: Border(
               bottom: BorderSide(
@@ -9769,30 +12235,15 @@ class _TabButton extends StatelessWidget {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, size: 17, color: color),
-              const SizedBox(width: 7),
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 8),
               Text(
                 label,
                 style: GoogleFonts.oswald(
-                  fontSize: 14.5,
-                  fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                  fontSize: 16,
+                  height: 20 / 16,
+                  fontWeight: FontWeight.w500,
                   color: color,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                decoration: BoxDecoration(
-                  color: active ? palette.secondaryContainer : palette.surfaceLow,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  '$count',
-                  style: GoogleFonts.oswald(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
-                    color: active ? palette.onSecondaryContainer : palette.outline,
-                  ),
                 ),
               ),
             ],
@@ -9813,13 +12264,13 @@ class _RouletteBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return Material(
-      color: palette.surfaceLow,
+      color: AppPalette.cardSurface(context),
       borderRadius: BorderRadius.circular(8),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
             border: Border.all(color: palette.outlineVariant),
@@ -9834,17 +12285,20 @@ class _RouletteBanner extends StatelessWidget {
                   shape: BoxShape.circle,
                 ),
                 child: Icon(
-                  Icons.casino_outlined,
-                  size: 18,
-                  color: palette.secondary,
+                  Icons.casino,
+                  size: 16,
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? palette.secondary
+                      : palette.primary,
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'Qu’est-ce qu’on regarde ce soir ?',
+                  "Qu'est-ce qu'on regarde ce soir ?",
                   style: GoogleFonts.oswald(
-                    fontSize: 12.5,
+                    fontSize: 14,
+                    height: 18 / 14,
                     fontWeight: FontWeight.w500,
                     color: palette.onSurface,
                   ),
@@ -9853,8 +12307,11 @@ class _RouletteBanner extends StatelessWidget {
               Text(
                 '${formatTotalDuration(remaining)} à voir',
                 style: GoogleFonts.oswald(
-                  fontSize: 10.5,
+                  fontSize: 12,
+                  height: 16 / 12,
+                  fontWeight: FontWeight.w600,
                   color: palette.onSurfaceVariant,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
             ],
@@ -9869,6 +12326,8 @@ class _SearchRow extends StatelessWidget {
   const _SearchRow({
     required this.controller,
     required this.query,
+    required this.sort,
+    required this.genre,
     required this.onSearch,
     required this.onSort,
     required this.onFilter,
@@ -9876,13 +12335,18 @@ class _SearchRow extends StatelessWidget {
 
   final TextEditingController controller;
   final TitreQuery query;
+  final TitreSort sort;
+  final String? genre;
   final ValueChanged<String> onSearch;
-  final VoidCallback onSort;
-  final VoidCallback onFilter;
+  final ValueChanged<TitreSort> onSort;
+  final ValueChanged<String> onFilter;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final activeColor = isDark ? palette.secondary : palette.primary;
+    final activeForeground = isDark ? palette.onSecondary : palette.onPrimary;
     return Row(
       children: [
         Expanded(
@@ -9893,22 +12357,46 @@ class _SearchRow extends StatelessWidget {
               onChanged: onSearch,
               textInputAction: TextInputAction.search,
               style: GoogleFonts.oswald(
-                fontSize: 13.5,
+                fontSize: 14,
+                height: 20 / 14,
                 color: palette.onSurface,
               ),
+              cursorColor: palette.primary,
+              textAlignVertical: TextAlignVertical.center,
               decoration: InputDecoration(
-                hintText: 'Rechercher…',
+                constraints: const BoxConstraints(minHeight: 44, maxHeight: 44),
+                hintText: 'Rechercher...',
                 hintStyle: GoogleFonts.oswald(
-                  fontSize: 13.5,
+                  fontSize: 14,
+                  height: 20 / 14,
                   color: palette.outline,
                 ),
                 prefixIcon: Icon(
                   Icons.search_rounded,
-                  size: 19,
+                  size: 20,
                   color: palette.onSurfaceVariant,
                 ),
-                contentPadding: EdgeInsets.zero,
-                fillColor: palette.surfaceLow,
+                prefixIconConstraints: const BoxConstraints.tightFor(
+                  width: 40,
+                  height: 44,
+                ),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 10,
+                ),
+                fillColor: AppPalette.cardSurface(context),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(3),
+                  borderSide: BorderSide(color: palette.outlineVariant),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(3),
+                  borderSide: BorderSide(color: palette.outlineVariant),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(3),
+                  borderSide: BorderSide(color: palette.primary),
+                ),
                 suffixIcon: query.search.isEmpty
                     ? null
                     : IconButton(
@@ -9922,18 +12410,78 @@ class _SearchRow extends StatelessWidget {
             ),
           ),
         ),
-        const SizedBox(width: 8),
-        _SmallSquareButton(
-          icon: Icons.swap_vert_rounded,
+        const SizedBox(width: 4),
+        PopupMenuButton<TitreSort>(
           tooltip: 'Trier',
-          onTap: onSort,
+          position: PopupMenuPosition.under,
+          offset: const Offset(0, 4),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints.tightFor(width: 224),
+          color: palette.surfaceLowest,
+          surfaceTintColor: Colors.transparent,
+          elevation: 8,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8),
+            side: BorderSide(color: palette.outlineVariant),
+          ),
+          onSelected: onSort,
+          itemBuilder: (context) => [
+            for (final option in TitreSort.values)
+              PopupMenuItem<TitreSort>(
+                value: option,
+                height: 44,
+                child: _ChoiceMenuLabel(
+                  label: option.label,
+                  selected: option == sort,
+                ),
+              ),
+          ],
+          child: _SmallSquareButton(
+            icon: Icons.swap_vert_rounded,
+            active: sort != TitreSort.added,
+            activeColor: activeColor,
+            activeForeground: activeForeground,
+          ),
         ),
-        const SizedBox(width: 8),
-        _SmallSquareButton(
-          icon: Icons.tune_rounded,
+        const SizedBox(width: 4),
+        PopupMenuButton<String>(
           tooltip: 'Filtrer par genre',
-          onTap: onFilter,
-          badge: query.activeFilterCount,
+          position: PopupMenuPosition.under,
+          offset: const Offset(0, 4),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints.tightFor(width: 208),
+          color: palette.surfaceLowest,
+          surfaceTintColor: Colors.transparent,
+          elevation: 8,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(8),
+            side: BorderSide(color: palette.outlineVariant),
+          ),
+          onSelected: onFilter,
+          itemBuilder: (context) => [
+            for (final option in const [
+              'Tous',
+              'Science-Fiction',
+              'Drame',
+              'Animation',
+              'Comédie',
+              'Thriller',
+            ])
+              PopupMenuItem<String>(
+                value: option == 'Tous' ? '' : option,
+                height: 44,
+                child: _ChoiceMenuLabel(
+                  label: option,
+                  selected: option == 'Tous' ? genre == null : genre == option,
+                ),
+              ),
+          ],
+          child: _SmallSquareButton(
+            icon: Icons.tune_rounded,
+            active: genre != null,
+            activeColor: activeColor,
+            activeForeground: activeForeground,
+          ),
         ),
       ],
     );
@@ -9943,121 +12491,92 @@ class _SearchRow extends StatelessWidget {
 class _SmallSquareButton extends StatelessWidget {
   const _SmallSquareButton({
     required this.icon,
-    required this.onTap,
-    required this.tooltip,
-    this.badge = 0,
+    required this.active,
+    required this.activeColor,
+    required this.activeForeground,
   });
 
   final IconData icon;
-  final VoidCallback onTap;
-  final String tooltip;
-  final int badge;
+  final bool active;
+  final Color activeColor;
+  final Color activeForeground;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          width: 44,
-          height: 44,
-          decoration: BoxDecoration(
-            color: palette.surfaceLow,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: palette.outlineVariant),
-          ),
-          child: Stack(
-            alignment: Alignment.center,
-            clipBehavior: Clip.none,
-            children: [
-              Icon(icon, size: 19, color: palette.onSurfaceVariant),
-              if (badge > 0)
-                Positioned(
-                  right: 5,
-                  top: 5,
-                  child: Container(
-                    width: 13,
-                    height: 13,
-                    decoration: BoxDecoration(
-                      color: palette.secondary,
-                      shape: BoxShape.circle,
-                    ),
-                    alignment: Alignment.center,
-                    child: Text(
-                      '$badge',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 8,
-                        fontWeight: FontWeight.w700,
-                        height: 1,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        color: active ? activeColor : AppPalette.cardSurface(context),
+        borderRadius: BorderRadius.circular(3),
+        border: Border.all(
+          color: active ? activeColor : palette.outlineVariant,
         ),
+      ),
+      alignment: Alignment.center,
+      child: Icon(
+        icon,
+        size: 20,
+        color: active ? activeForeground : palette.onSurfaceVariant,
       ),
     );
   }
 }
 
-class _ActiveFilters extends StatelessWidget {
-  const _ActiveFilters({
-    required this.query,
-    required this.onClearSearch,
-    required this.onRemoveGenre,
-    required this.onClearGenres,
-  });
+class _ChoiceMenuLabel extends StatelessWidget {
+  const _ChoiceMenuLabel({required this.label, required this.selected});
 
-  final TitreQuery query;
-  final VoidCallback onClearSearch;
-  final ValueChanged<String> onRemoveGenre;
-  final VoidCallback onClearGenres;
+  final String label;
+  final bool selected;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return SizedBox(
-      height: 32,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        children: [
-          if (query.search.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: InputChip(
-                label: Text('« ${query.search} »'),
-                onDeleted: onClearSearch,
-                visualDensity: VisualDensity.compact,
-                deleteIcon: const Icon(Icons.close_rounded, size: 14),
-              ),
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: GoogleFonts.oswald(
+              fontSize: 14,
+              height: 18 / 14,
+              color: palette.onSurface,
             ),
-          for (final genre in query.genres)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
-              child: InputChip(
-                label: Text(genre),
-                onDeleted: () => onRemoveGenre(genre),
-                visualDensity: VisualDensity.compact,
-                deleteIcon: const Icon(Icons.close_rounded, size: 14),
-              ),
-            ),
-          if (query.genres.isNotEmpty)
-            TextButton.icon(
-              onPressed: onClearGenres,
-              icon: const Icon(Icons.restart_alt_rounded, size: 14),
-              label: const Text('Effacer'),
-              style: TextButton.styleFrom(
-                foregroundColor: palette.onSurfaceVariant,
-                textStyle: const TextStyle(fontSize: 11),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-              ),
-            ),
-        ],
+          ),
+        ),
+        Icon(
+          Icons.check_rounded,
+          size: 18,
+          color: selected ? palette.primary : Colors.transparent,
+        ),
+      ],
+    );
+  }
+}
+
+class _EmptyResults extends StatelessWidget {
+  const _EmptyResults({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = AppPalette.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 32),
+      decoration: BoxDecoration(
+        color: palette.surfaceLow,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Text(
+        message,
+        textAlign: TextAlign.center,
+        style: GoogleFonts.oswald(
+          fontSize: 14,
+          height: 20 / 14,
+          color: palette.onSurfaceVariant,
+        ),
       ),
     );
   }
@@ -10100,7 +12619,6 @@ import '../../widgets/info_row.dart';
 import '../../widgets/poster_image.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/shared_list_dialogs.dart';
-import '../../widgets/star_rating.dart';
 
 class TitreDetailScreen extends ConsumerWidget {
   const TitreDetailScreen({super.key, required this.titreId});
@@ -10112,9 +12630,8 @@ class TitreDetailScreen extends ConsumerWidget {
     final titlesAsync = ref.watch(titresProvider);
 
     return titlesAsync.when(
-      loading: () => const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
-      ),
+      loading: () =>
+          const Scaffold(body: Center(child: CircularProgressIndicator())),
       error: (_, __) => Scaffold(
         appBar: AppBar(),
         body: EmptyState(
@@ -10165,82 +12682,81 @@ class _DetailBody extends ConsumerWidget {
       body: CustomScrollView(
         physics: const BouncingScrollPhysics(),
         slivers: [
-          SliverAppBar(
-            pinned: true,
-            expandedHeight: 430,
-            backgroundColor: palette.background,
-            surfaceTintColor: Colors.transparent,
-            leading: Padding(
-              padding: const EdgeInsets.all(8),
-              child: SurfaceIconButton(
-                icon: Icons.arrow_back_rounded,
-                background: palette.surfaceLowest.withValues(alpha: 0.85),
-                onPressed: () => context.pop(),
-              ),
-            ),
-            actions: [
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: SurfaceIconButton(
-                  icon: Icons.edit_outlined,
-                  tooltip: 'Modifier',
-                  background: palette.surfaceLowest.withValues(alpha: 0.85),
-                  onPressed: () {
-                    if (titre.id != null) {
-                      context.push('/titre/${titre.id}/modifier');
-                    }
-                  },
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(right: 12),
-                child: SurfaceIconButton(
-                  icon: Icons.ios_share_rounded,
-                  tooltip: 'Partager',
-                  background: palette.surfaceLowest.withValues(alpha: 0.85),
-                  onPressed: () => showAddToSharedListSheet(
-                    context,
-                    ref,
-                    titre,
-                  ),
-                ),
-              ),
-            ],
-            flexibleSpace: FlexibleSpaceBar(
-              collapseMode: CollapseMode.parallax,
-              background: Stack(
-                fit: StackFit.expand,
-                children: [
-                  Hero(
-                    tag: heroTag,
-                    child: PosterImage(
-                      path: titre.imagePath,
-                      title: titre.nom,
-                      showTitleFallback: true,
+          SliverToBoxAdapter(
+            child: Column(
+              children: [
+                SafeArea(
+                  bottom: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 16, 24, 12),
+                    child: Row(
+                      children: [
+                        SurfaceIconButton(
+                          icon: Icons.arrow_back_rounded,
+                          tooltip: 'Retour à la liste',
+                          onPressed: () => context.pop(),
+                        ),
+                        Expanded(
+                          child: Text(
+                            'Fiche titre',
+                            textAlign: TextAlign.center,
+                            style: GoogleFonts.oswald(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: palette.onSurface,
+                            ),
+                          ),
+                        ),
+                        SurfaceIconButton(
+                          icon: Icons.edit_outlined,
+                          tooltip: 'Modifier',
+                          onPressed: () {
+                            if (titre.id != null) {
+                              context.push('/titre/${titre.id}/modifier');
+                            }
+                          },
+                        ),
+                      ],
                     ),
                   ),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [
-                          palette.background.withValues(alpha: 0.25),
-                          palette.background.withValues(alpha: 0.0),
-                          palette.background.withValues(alpha: 0.7),
-                          palette.background,
-                        ],
-                        stops: const [0, 0.35, 0.82, 1],
+                ),
+                AspectRatio(
+                  aspectRatio: 4 / 3,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Hero(
+                        tag: heroTag,
+                        child: PosterImage(
+                          path: titre.imagePath,
+                          title: titre.nom,
+                          showTitleFallback: true,
+                        ),
                       ),
-                    ),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              palette.background.withValues(alpha: 0.55),
+                              Colors.transparent,
+                              Colors.transparent,
+                              palette.background.withValues(alpha: 0.55),
+                            ],
+                            stops: const [0, 0.22, 0.72, 1],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 40),
+              padding: const EdgeInsets.fromLTRB(24, 16, 24, 40),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -10250,17 +12766,13 @@ class _DetailBody extends ConsumerWidget {
                     children: [
                       _Badge(
                         label: titre.typeLabel,
-                        color: palette.secondary,
-                        background: palette.secondaryContainer,
+                        color: palette.onSurface,
+                        background: palette.surfaceLow,
                       ),
                       _Badge(
                         label: titre.vu ? 'Déjà vu' : 'À voir',
-                        color: titre.vu
-                            ? palette.success
-                            : palette.onSurfaceVariant,
-                        background: titre.vu
-                            ? palette.successContainer
-                            : palette.surfaceLow,
+                        color: palette.onSurface,
+                        background: palette.surfaceLow,
                       ),
                       if (titre.isSerie && titre.saison != null)
                         _Badge(
@@ -10274,7 +12786,7 @@ class _DetailBody extends ConsumerWidget {
                   Text(
                     titre.nom,
                     style: GoogleFonts.anton(
-                      fontSize: 36,
+                      fontSize: 22,
                       height: 1.03,
                       letterSpacing: 0.2,
                       color: palette.onSurface,
@@ -10289,222 +12801,117 @@ class _DetailBody extends ConsumerWidget {
                       color: palette.onSurfaceVariant,
                     ),
                   ),
-                  const SizedBox(height: 20),
-                  Row(
+                  if (titre.vu) ...[
+                    const SizedBox(height: 16),
+                    _RatingSection(titre: titre),
+                  ],
+                  SectionHeader(
+                    title: 'Synopsis',
+                    padding: const EdgeInsets.only(top: 16, bottom: 8),
+                  ),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      if (titre.vu && titre.note != null) ...[
-                        RatingPill(note: titre.note!),
-                        const SizedBox(width: 12),
-                      ],
-                      Expanded(
-                        child: SizedBox(
-                          height: 50,
-                          child: PrimaryActionButton(
-                            label: titre.vu
-                                ? 'Repasser en « À voir »'
-                                : 'Marquer comme vu',
-                            icon: titre.vu
-                                ? Icons.bookmark_border_rounded
-                                : Icons.check_circle_outline_rounded,
-                            onPressed: () async {
-                              final wasSeen = titre.vu;
-                              await ref
-                                  .read(titresProvider.notifier)
-                                  .toggleSeen(titre);
-                              if (!context.mounted) return;
-                              AppSnackBar.show(
-                                context,
-                                wasSeen
-                                    ? '« ${titre.nom} » repassé en À voir.'
-                                    : '« ${titre.nom} » marqué comme vu.',
-                              );
-                            },
-                          ),
+                      Text(
+                        titre.synopsis.trim().isEmpty
+                            ? 'Aucun synopsis renseigné pour ce titre.'
+                            : titre.synopsis,
+                        style: GoogleFonts.oswald(
+                          fontSize: 14,
+                          height: 1.5,
+                          color: titre.synopsis.trim().isEmpty
+                              ? palette.outline
+                              : palette.onSurfaceVariant,
                         ),
                       ),
+                      if (titre.realisateur.trim().isNotEmpty ||
+                          titre.acteurs.trim().isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          [
+                            if (titre.realisateur.trim().isNotEmpty)
+                              'De ${titre.realisateur.trim()}',
+                            if (titre.acteurs.trim().isNotEmpty)
+                              titre.acteurs.trim(),
+                          ].join(' · '),
+                          style: GoogleFonts.oswald(
+                            fontSize: 12,
+                            color: palette.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
-                  if (!titre.vu) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      'Astuce : marquez le titre comme vu pour débloquer la note '
-                      'et la date de visionnage.',
-                      style: GoogleFonts.oswald(
-                        fontSize: 11.5,
-                        height: 1.4,
-                        color: palette.outline,
+                  const SizedBox(height: 12),
+                  Column(
+                    children: [
+                      InfoRow(
+                        icon: Icons.movie_outlined,
+                        label: 'Format',
+                        value: titre.typeLabel,
                       ),
-                    ),
-                  ],
-                  SectionHeader(title: 'Synopsis'),
-                  SectionCard(
-                    child: Text(
-                      titre.synopsis.trim().isEmpty
-                          ? 'Aucun synopsis renseigné pour ce titre.'
-                          : titre.synopsis,
-                      style: GoogleFonts.oswald(
-                        fontSize: 14.5,
-                        height: 1.55,
-                        color: titre.synopsis.trim().isEmpty
-                            ? palette.outline
-                            : palette.onSurfaceVariant,
+                      InfoRow(
+                        icon: Icons.category_outlined,
+                        label: 'Genre',
+                        value: titre.genres.isEmpty ? '—' : titre.genreLabel,
                       ),
-                    ),
-                  ),
-                  SectionHeader(title: 'Informations'),
-                  SectionCard(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 2,
-                    ),
-                    child: Column(
-                      children: [
+                      InfoRow(
+                        icon: Icons.calendar_today_outlined,
+                        label: 'Année',
+                        value: titre.annee == 0 ? '—' : '${titre.annee}',
+                      ),
+                      InfoRow(
+                        icon: Icons.timer_outlined,
+                        label: 'Durée',
+                        value: titre.durationLabel,
+                      ),
+                      InfoRow(
+                        icon: Icons.live_tv_outlined,
+                        label: 'Plateforme',
+                        value: titre.plateforme,
+                        showDivider: !titre.isSerie && !titre.vu,
+                      ),
+                      if (titre.isSerie)
                         InfoRow(
-                          icon: Icons.calendar_today_outlined,
-                          label: 'Année de sortie',
-                          value: titre.annee == 0 ? '—' : '${titre.annee}',
-                        ),
-                        InfoRow(
-                          icon: Icons.timer_outlined,
-                          label: titre.isSerie ? 'Durée par épisode' : 'Durée',
-                          value: titre.durationLabel,
-                        ),
-                        InfoRow(
-                          icon: Icons.live_tv_outlined,
-                          label: 'Plateforme',
-                          value: titre.plateforme,
-                        ),
-                        if (titre.isSerie)
-                          InfoRow(
-                            icon: Icons.video_library_outlined,
-                            label: 'Saison / Épisode',
-                            value: titre.saison == null
-                                ? '—'
-                                : 'Saison ${titre.saison}'
+                          icon: Icons.video_library_outlined,
+                          label: 'Saison / Épisode',
+                          value: titre.saison == null
+                              ? '—'
+                              : 'Saison ${titre.saison}'
                                     '${titre.episode == null ? '' : ' · Épisode ${titre.episode}'}',
-                          ),
-                        InfoRow(
-                          icon: Icons.theater_comedy_outlined,
-                          label: 'Réalisation',
-                          value: titre.realisateur.trim().isEmpty
-                              ? '—'
-                              : titre.realisateur,
+                          showDivider: !titre.vu,
                         ),
+                      if (titre.vu)
                         InfoRow(
-                          icon: Icons.groups_2_outlined,
-                          label: 'Distribution',
-                          value: titre.acteurs.trim().isEmpty
-                              ? '—'
-                              : titre.acteurs,
-                        ),
-                        InfoRow(
-                          icon: Icons.category_outlined,
-                          label: 'Genres',
-                          value: titre.genres.isEmpty ? '—' : titre.genreLabel,
+                          icon: Icons.event_available_outlined,
+                          label: 'Vu le',
+                          value: formatFrenchDate(titre.dateVisionnage),
                           showDivider: false,
                         ),
-                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: PrimaryActionButton(
+                      label: titre.vu ? 'Marqué comme vu' : 'Marquer comme vu',
+                      icon: Icons.check_circle_outline_rounded,
+                      height: 44,
+                      onPressed: () async {
+                        final wasSeen = titre.vu;
+                        await ref
+                            .read(titresProvider.notifier)
+                            .toggleSeen(titre);
+                        if (!context.mounted) return;
+                        AppSnackBar.show(
+                          context,
+                          wasSeen
+                              ? '« ${titre.nom} » repassé en À voir.'
+                              : '« ${titre.nom} » marqué comme vu.',
+                        );
+                      },
                     ),
                   ),
-                  if (titre.vu) ...[
-                    SectionHeader(title: 'Mon avis'),
-                    SectionCard(
-                      child: Column(
-                        children: [
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              Text(
-                                titre.ratingLabel,
-                                style: GoogleFonts.anton(
-                                  fontSize: 58,
-                                  height: 0.9,
-                                  color: palette.secondary,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Padding(
-                                padding: const EdgeInsets.only(top: 12),
-                                child: Text(
-                                  '/ 5',
-                                  style: GoogleFonts.oswald(
-                                    fontSize: 14,
-                                    color: palette.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                              const Spacer(),
-                              Icon(
-                                Icons.star_rounded,
-                                color: palette.star,
-                                size: 30,
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: StarRating(
-                              value: titre.note,
-                              size: 34,
-                              spacing: 6,
-                              onChanged: (note) async {
-                                await ref
-                                    .read(titresProvider.notifier)
-                                    .setNote(titre, note);
-                                if (!context.mounted) return;
-                                AppSnackBar.show(
-                                  context,
-                                  'Note enregistrée : ${formatNote(note)} / 5',
-                                );
-                              },
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              'Touchez une étoile pour modifier votre note.',
-                              style: GoogleFonts.oswald(
-                                fontSize: 11.5,
-                                color: palette.outline,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          Divider(color: palette.outlineVariant),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              Icon(
-                                Icons.event_available_outlined,
-                                size: 17,
-                                color: palette.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 9),
-                              Expanded(
-                                child: Text(
-                                  'Visionné le',
-                                  style: GoogleFonts.oswald(
-                                    fontSize: 13.5,
-                                    color: palette.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                              Text(
-                                formatFrenchDate(titre.dateVisionnage),
-                                style: GoogleFonts.oswald(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: palette.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
                   const SizedBox(height: 26),
                   Row(
                     children: [
@@ -10578,6 +12985,105 @@ class _DetailBody extends ConsumerWidget {
     final notifier = ref.read(titresProvider.notifier);
     context.pop();
     await notifier.delete(titre);
+  }
+}
+
+class _RatingSection extends ConsumerWidget {
+  const _RatingSection({required this.titre});
+
+  final Titre titre;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final palette = AppPalette.of(context);
+    final note = titre.note;
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      decoration: BoxDecoration(
+        border: Border.symmetric(
+          horizontal: BorderSide(color: palette.outlineVariant),
+        ),
+      ),
+      child: Column(
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Text(
+                note == null ? '0' : formatNote(note),
+                style: GoogleFonts.anton(
+                  fontSize: 56,
+                  height: 0.9,
+                  color: palette.star,
+                ),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                '/ 5',
+                style: GoogleFonts.oswald(
+                  fontSize: 14,
+                  color: palette.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            note == null
+                ? 'Pas encore noté'
+                : note >= 4.5
+                ? 'Coup de cœur personnel'
+                : 'Votre appréciation personnelle',
+            style: GoogleFonts.oswald(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: palette.onSurface,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var index = 1; index <= 5; index++) ...[
+                if (index > 1) const SizedBox(width: 8),
+                Material(
+                  color: palette.surfaceLow,
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () async {
+                      await ref
+                          .read(titresProvider.notifier)
+                          .setNote(titre, index.toDouble());
+                      if (!context.mounted) return;
+                      AppSnackBar.show(
+                        context,
+                        'Note enregistrée : ${formatNote(index.toDouble())} / 5',
+                      );
+                    },
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Icon(
+                        note != null && note >= index
+                            ? Icons.star_rounded
+                            : Icons.star_outline_rounded,
+                        size: 20,
+                        color: note != null && note >= index
+                            ? palette.star
+                            : palette.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -10726,13 +13232,13 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
       _acteursController.text = found.acteurs;
       _synopsisController.text = found.synopsis;
       _saisonController.text = found.saison == null ? '' : '${found.saison}';
-      _episodeController.text =
-          found.episode == null ? '' : '${found.episode}';
+      _episodeController.text = found.episode == null ? '' : '${found.episode}';
       setState(() {
         _type = found!.type;
         _genres = found.genres.toSet();
-        _plateforme =
-            kPlatforms.contains(found.plateforme) ? found.plateforme : 'Autre';
+        _plateforme = kPlatforms.contains(found.plateforme)
+            ? found.plateforme
+            : 'Autre';
         _vu = found.vu;
         _note = found.note;
         _dateVisionnage = found.dateVisionnage;
@@ -10783,15 +13289,18 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
       if (result.year != null) _anneeController.text = '${result.year}';
       _dureeController.text = '${details.duration}';
       _genres = details.genres.toSet();
-      _plateforme =
-          kPlatforms.contains(details.platform) ? details.platform : 'Autre';
+      _plateforme = kPlatforms.contains(details.platform)
+          ? details.platform
+          : 'Autre';
       _realisateurController.text = details.director;
       _acteursController.text = details.actors;
       _synopsisController.text = details.synopsis;
-      _saisonController.text =
-          details.saison == null ? '' : '${details.saison}';
-      _episodeController.text =
-          details.episode == null ? '' : '${details.episode}';
+      _saisonController.text = details.saison == null
+          ? ''
+          : '${details.saison}';
+      _episodeController.text = details.episode == null
+          ? ''
+          : '${details.episode}';
       _genreError = false;
       _downloadingPoster = details.posterUrl != null;
     });
@@ -10830,11 +13339,7 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
     if (!(_formKey.currentState?.validate() ?? false)) return;
     if (_genres.isEmpty) {
       setState(() => _genreError = true);
-      AppSnackBar.show(
-        context,
-        'Choisissez au moins un genre.',
-        error: true,
-      );
+      AppSnackBar.show(context, 'Choisissez au moins un genre.', error: true);
       return;
     }
 
@@ -10875,19 +13380,19 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
     setState(() => _saving = true);
     try {
       if (_existing == null) {
-        final duplicate =
-            await ref.read(titreRepositoryProvider).hasDuplicate(
-                  userId: userId,
-                  nom: titre.nom,
-                  annee: titre.annee,
-                  tmdbId: titre.tmdbId,
-                );
+        final duplicate = await ref
+            .read(titreRepositoryProvider)
+            .hasDuplicate(
+              userId: userId,
+              nom: titre.nom,
+              annee: titre.annee,
+              tmdbId: titre.tmdbId,
+            );
         if (duplicate && mounted) {
           final addAnyway = await showConfirmDialog(
             context,
             title: 'Titre déjà présent',
-            message:
-                'Un titre similaire existe déjà dans votre collection. L’ajouter quand même ?',
+            message: 'Un titre similaire existe déjà dans votre collection. L’ajouter quand même ?',
             confirmLabel: 'Ajouter',
           );
           if (!addAnyway) {
@@ -10897,6 +13402,11 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
         }
         await ref.read(titresProvider.notifier).add(titre);
         if (!mounted) return;
+        // Ouvre l'onglet correspondant au statut du nouveau titre et efface
+        // recherche/filtres : sans cela, la carte restait invisible tant que
+        // l'utilisateur n'avait pas relancé l'application.
+        ref.read(titreQueryProvider.notifier).reveal(titre.vu);
+        ref.read(listRevealProvider.notifier).reveal();
         AppSnackBar.show(context, '« ${titre.nom} » ajouté à votre liste.');
       } else {
         await ref.read(titresProvider.notifier).updateTitre(titre);
@@ -10927,30 +13437,14 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
           icon: const Icon(Icons.close_rounded),
         ),
         title: Text(widget.isEditing ? 'Modifier le titre' : 'Nouveau titre'),
-        actions: [
-          TextButton(
-            onPressed: _saving || !_ready ? null : _save,
-            child: Text(
-              _saving ? 'Enregistrement…' : 'Enregistrer',
-              style: GoogleFonts.oswald(
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: palette.primary,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-        ],
       ),
       body: _buildBody(palette),
       bottomNavigationBar: _ready && _loadError == null
           ? Container(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+              padding: const EdgeInsets.fromLTRB(24, 12, 24, 12),
               decoration: BoxDecoration(
                 color: palette.background,
-                border: Border(
-                  top: BorderSide(color: palette.outlineVariant),
-                ),
+                border: Border(top: BorderSide(color: palette.outlineVariant)),
               ),
               child: SafeArea(
                 top: false,
@@ -10977,10 +13471,7 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
             child: Text(
               _loadError!,
               textAlign: TextAlign.center,
-              style: GoogleFonts.oswald(
-                fontSize: 14,
-                color: palette.error,
-              ),
+              style: GoogleFonts.oswald(fontSize: 14, color: palette.error),
             ),
           ),
         );
@@ -10991,84 +13482,22 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
     return Form(
       key: _formKey,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(20, 8, 20, 30),
+        padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         children: [
           _TmdbBanner(onTap: _openTmdbSearch),
           SectionHeader(
             title: 'Affiche',
-            padding: const EdgeInsets.only(top: 20, bottom: 10),
+            padding: const EdgeInsets.only(top: 12, bottom: 6),
           ),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _PosterPicker(
-                imagePath: _imagePath,
-                title: _nomController.text,
-                downloading: _downloadingPoster,
-                onPick: _pickPoster,
-                onRemove: () => setState(() => _imagePath = null),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Une affiche rend votre collection plus belle.',
-                      style: GoogleFonts.oswald(
-                        fontSize: 13,
-                        height: 1.45,
-                        color: palette.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    OutlinedButton.icon(
-                      onPressed: _downloadingPoster ? null : _pickPoster,
-                      icon: const Icon(Icons.photo_library_outlined, size: 17),
-                      label: const Text('Choisir une image'),
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(0, 40),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                      ),
-                    ),
-                    if (_downloadingPoster) ...[
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          const SizedBox(
-                            width: 13,
-                            height: 13,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            'Téléchargement…',
-                            style: GoogleFonts.oswald(
-                              fontSize: 11,
-                              color: palette.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                    const SizedBox(height: 10),
-                    Text(
-                      'Facultatif · stockée sur cet appareil.',
-                      style: GoogleFonts.oswald(
-                        fontSize: 10.5,
-                        color: palette.outline,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+          _PosterPicker(
+            imagePath: _imagePath,
+            title: _nomController.text,
+            downloading: _downloadingPoster,
+            onPick: _pickPoster,
+            onRemove: () => setState(() => _imagePath = null),
           ),
-          SectionHeader(
-            title: 'Le titre',
-            padding: const EdgeInsets.only(top: 26, bottom: 10),
-          ),
+          const SizedBox(height: 12),
           AppTextField(
             controller: _nomController,
             label: 'Nom du film ou de la série',
@@ -11079,7 +13508,7 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
             validator: Validators.titreNom,
             onChanged: (_) => setState(() {}),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           SectionLabel('Type de contenu'),
           SegmentedButton<TitreType>(
             segments: const [
@@ -11099,8 +13528,8 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
               setState(() => _type = selection.first);
             },
             style: SegmentedButton.styleFrom(
-              selectedBackgroundColor: palette.secondaryContainer,
-              selectedForegroundColor: palette.onSecondaryContainer,
+              selectedBackgroundColor: palette.secondary,
+              selectedForegroundColor: palette.onSecondary,
               foregroundColor: palette.onSurfaceVariant,
               side: BorderSide(color: palette.outlineVariant),
               textStyle: GoogleFonts.oswald(
@@ -11109,87 +13538,26 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
               ),
             ),
           ),
-          const SizedBox(height: 16),
-          GenreSelector(
-            selected: _genres,
-            onChanged: (genres) {
-              setState(() {
-                _genres = genres;
-                _genreError = false;
-              });
-            },
-          ),
-          if (_genreError)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                'Sélectionnez au moins un genre.',
-                style: GoogleFonts.oswald(fontSize: 12, color: palette.error),
-              ),
-            ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: AppTextField(
-                  controller: _anneeController,
-                  label: 'Année',
-                  hint: '2024',
-                  prefixIcon: Icons.calendar_today_outlined,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  textInputAction: TextInputAction.next,
-                  validator: Validators.year,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: AppTextField(
-                  controller: _dureeController,
-                  label: _type == TitreType.serie
-                      ? 'Durée / épisode'
-                      : 'Durée (min)',
-                  hint: '120',
-                  prefixIcon: Icons.timer_outlined,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  textInputAction: TextInputAction.next,
-                  validator: Validators.duration,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          AppDropdownField<String>(
-            value: _plateforme,
-            items: kPlatforms,
-            label: 'Plateforme',
-            onChanged: (value) {
-              if (value != null) setState(() => _plateforme = value);
-            },
-          ),
           if (_type == TitreType.serie) ...[
-            const SizedBox(height: 16),
+            const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
                   child: AppTextField(
                     controller: _saisonController,
-                    label: 'Saison (optionnel)',
+                    label: 'Saison',
                     hint: '1',
-                    prefixIcon: Icons.video_library_outlined,
                     keyboardType: TextInputType.number,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                     textInputAction: TextInputAction.next,
                   ),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 8),
                 Expanded(
                   child: AppTextField(
                     controller: _episodeController,
-                    label: 'Épisode (optionnel)',
+                    label: 'Épisode',
                     hint: '1',
-                    prefixIcon: Icons.playlist_play_rounded,
                     keyboardType: TextInputType.number,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                     textInputAction: TextInputAction.next,
@@ -11198,168 +13566,194 @@ class _TitreFormScreenState extends ConsumerState<TitreFormScreen> {
               ],
             ),
           ],
-          SectionHeader(
-            title: 'Détails',
-            padding: const EdgeInsets.only(top: 26, bottom: 10),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: GenreSelector(
+                  selected: _genres,
+                  label: 'Genre',
+                  onChanged: (genres) {
+                    setState(() {
+                      _genres = genres;
+                      _genreError = false;
+                    });
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: AppTextField(
+                  controller: _anneeController,
+                  label: 'Année',
+                  hint: '2024',
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  textInputAction: TextInputAction.next,
+                  validator: Validators.year,
+                ),
+              ),
+            ],
           ),
-          AppTextField(
-            controller: _realisateurController,
-            label: _type == TitreType.serie
-                ? 'Création / réalisation'
-                : 'Réalisation',
-            hint: 'Ex. Denis Villeneuve',
-            prefixIcon: Icons.theater_comedy_outlined,
-            textInputAction: TextInputAction.next,
+          if (_genreError)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                'Sélectionnez au moins un genre.',
+                style: GoogleFonts.oswald(fontSize: 11, color: palette.error),
+              ),
+            ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: AppTextField(
+                  controller: _dureeController,
+                  label: _type == TitreType.serie
+                      ? 'Durée / épisode'
+                      : 'Durée (min)',
+                  hint: '120',
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  textInputAction: TextInputAction.next,
+                  validator: Validators.duration,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: AppDropdownField<String>(
+                  value: _plateforme,
+                  items: kPlatforms,
+                  label: 'Plateforme',
+                  onChanged: (value) {
+                    if (value != null) setState(() => _plateforme = value);
+                  },
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 16),
-          AppTextField(
-            controller: _acteursController,
-            label: 'Acteurs principaux',
-            hint: 'Séparés par des virgules',
-            prefixIcon: Icons.groups_2_outlined,
-            textInputAction: TextInputAction.next,
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: AppTextField(
+                  controller: _realisateurController,
+                  label: 'Réalisateur',
+                  hint: 'Ex. Denis Villeneuve',
+                  textInputAction: TextInputAction.next,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: AppTextField(
+                  controller: _acteursController,
+                  label: 'Acteurs clés',
+                  hint: 'Séparés par des virgules',
+                  textInputAction: TextInputAction.next,
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           AppTextField(
             controller: _synopsisController,
             label: 'Synopsis',
             hint: 'Résumé de l’histoire…',
-            maxLines: 5,
-            minLines: 3,
+            maxLines: 3,
+            minLines: 2,
             textCapitalization: TextCapitalization.sentences,
           ),
           SectionHeader(
-            title: 'Mon suivi',
-            padding: const EdgeInsets.only(top: 26, bottom: 10),
+            title: 'Statut',
+            padding: const EdgeInsets.only(top: 10, bottom: 6),
           ),
-          Container(
-            decoration: BoxDecoration(
-              color: palette.surfaceLowest,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: palette.outlineVariant),
-            ),
-            child: SwitchListTile.adaptive(
-              value: _vu,
-              onChanged: (value) {
-                setState(() {
-                  _vu = value;
-                  if (value) {
-                    _dateVisionnage ??= DateTime.now();
-                  }
-                });
-              },
-              title: Text(
-                'Déjà vu',
-                style: GoogleFonts.oswald(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w500,
-                  color: palette.onSurface,
-                ),
-              ),
-              subtitle: Text(
-                _vu
-                    ? 'Ce titre apparaîtra dans « Déjà vus ».'
-                    : 'Ce titre restera dans « À voir ».',
-                style: GoogleFonts.oswald(
-                  fontSize: 11.5,
-                  color: palette.onSurfaceVariant,
-                ),
-              ),
-              secondary: Icon(
-                _vu
-                    ? Icons.check_circle_rounded
-                    : Icons.bookmark_border_rounded,
-                color: _vu ? palette.success : palette.onSurfaceVariant,
-              ),
+          SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment(value: false, label: Text('À voir')),
+              ButtonSegment(value: true, label: Text('Déjà vu')),
+            ],
+            selected: {_vu},
+            onSelectionChanged: (selection) {
+              setState(() {
+                _vu = selection.first;
+                if (_vu) _dateVisionnage ??= DateTime.now();
+              });
+            },
+            style: SegmentedButton.styleFrom(
+              selectedBackgroundColor: palette.secondary,
+              selectedForegroundColor: palette.onSecondary,
+              foregroundColor: palette.onSurfaceVariant,
+              side: BorderSide(color: palette.outlineVariant),
+              textStyle: GoogleFonts.oswald(fontSize: 13),
             ),
           ),
           if (_vu) ...[
-            const SizedBox(height: 16),
-            SectionCard(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SectionLabel('Ma note'),
-                  Row(
-                    children: [
-                      Text(
-                        formatNote(_note),
-                        style: GoogleFonts.anton(
-                          fontSize: 38,
-                          height: 0.95,
-                          color: palette.secondary,
-                        ),
-                      ),
-                      Text(
-                        ' / 5',
+            const SizedBox(height: 10),
+            SectionLabel('Date de visionnage'),
+            InkWell(
+              onTap: _pickWatchDate,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 11,
+                ),
+                decoration: BoxDecoration(
+                  color: palette.surfaceLowest,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: palette.outlineVariant),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        formatShortDate(_dateVisionnage),
                         style: GoogleFonts.oswald(
-                          fontSize: 13,
-                          color: palette.onSurfaceVariant,
+                          fontSize: 13.5,
+                          color: palette.onSurface,
                         ),
-                      ),
-                      const Spacer(),
-                      if (_note != null)
-                        TextButton(
-                          onPressed: () => setState(() => _note = null),
-                          child: const Text('Effacer'),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  StarRating(
-                    value: _note,
-                    size: 32,
-                    spacing: 6,
-                    onChanged: (value) => setState(() => _note = value),
-                  ),
-                  const SizedBox(height: 14),
-                  InkWell(
-                    onTap: _pickWatchDate,
-                    borderRadius: BorderRadius.circular(8),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 12,
-                      ),
-                      decoration: BoxDecoration(
-                        color: palette.surfaceLow,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: palette.outlineVariant),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.event_available_outlined,
-                            size: 18,
-                            color: palette.onSurfaceVariant,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              'Date de visionnage',
-                              style: GoogleFonts.oswald(
-                                fontSize: 13.5,
-                                color: palette.onSurfaceVariant,
-                              ),
-                            ),
-                          ),
-                          Text(
-                            formatShortDate(_dateVisionnage),
-                            style: GoogleFonts.oswald(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                              color: palette.onSurface,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Icon(
-                            Icons.keyboard_arrow_down_rounded,
-                            size: 18,
-                            color: palette.outline,
-                          ),
-                        ],
                       ),
                     ),
+                    Icon(
+                      Icons.calendar_today_outlined,
+                      size: 16,
+                      color: palette.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            SectionCard(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Note sur 5',
+                          style: GoogleFonts.oswald(
+                            fontSize: 13,
+                            color: palette.onSurface,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '${formatNote(_note)} / 5',
+                        style: GoogleFonts.anton(
+                          fontSize: 14,
+                          color: palette.star,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  StarRating(
+                    value: _note,
+                    size: 28,
+                    spacing: 8,
+                    onChanged: (value) => setState(() => _note = value),
                   ),
                 ],
               ),
@@ -11380,69 +13774,90 @@ class _TmdbBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return Material(
-      color: Colors.transparent,
+      color: palette.surfaceLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: palette.outlineVariant),
+      ),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          padding: const EdgeInsets.all(15),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                palette.primary.withValues(alpha: 0.16),
-                palette.secondary.withValues(alpha: 0.12),
-              ],
-            ),
-            border: Border.all(
-              color: palette.primary.withValues(alpha: 0.35),
-            ),
-          ),
-          child: Row(
+        borderRadius: BorderRadius.circular(10),
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: palette.primary.withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(
-                  Icons.auto_awesome_rounded,
-                  size: 20,
-                  color: palette.primary,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Remplir avec TMDB',
+              Row(
+                children: [
+                  Icon(
+                    Icons.auto_awesome_rounded,
+                    size: 17,
+                    color: palette.primary,
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      'Remplissage auto',
                       style: GoogleFonts.oswald(
-                        fontSize: 14.5,
+                        fontSize: 12.5,
                         fontWeight: FontWeight.w600,
                         color: palette.onSurface,
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Recherchez un film ou une série et pré-remplissez la fiche.',
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: palette.primaryContainer,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      'TMDB · API',
                       style: GoogleFonts.oswald(
-                        fontSize: 11.5,
-                        height: 1.35,
-                        color: palette.onSurfaceVariant,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w600,
+                        color: palette.onPrimaryContainer,
                       ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 7),
+              Container(
+                constraints: const BoxConstraints(minHeight: 40),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: palette.surfaceLowest,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: palette.outlineVariant),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.search_rounded,
+                      size: 17,
+                      color: palette.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        'Rechercher un film ou une série',
+                        style: GoogleFonts.oswald(
+                          fontSize: 11,
+                          color: palette.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      Icons.arrow_forward_rounded,
+                      size: 17,
+                      color: palette.primary,
                     ),
                   ],
                 ),
-              ),
-              Icon(
-                Icons.chevron_right_rounded,
-                color: palette.primary,
               ),
             ],
           ),
@@ -11470,72 +13885,100 @@ class _PosterPicker extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
-    return SizedBox(
-      width: 118,
-      child: Column(
-        children: [
-          GestureDetector(
-            onTap: downloading ? null : onPick,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: SizedBox(
-                width: 118,
-                height: 172,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    PosterImage(
-                      path: imagePath,
-                      title: title,
-                      showTitleFallback: true,
-                    ),
-                    if (downloading)
-                      ColoredBox(
-                        color: Colors.black.withValues(alpha: 0.45),
-                        child: const Center(
-                          child: SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.2,
-                              color: Colors.white,
+    final hasPoster = imagePath != null && imagePath!.isNotEmpty;
+    return GestureDetector(
+      onTap: downloading ? null : onPick,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox(
+          width: double.infinity,
+          height: 160,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Container(
+                decoration: BoxDecoration(
+                  color: palette.surfaceLow,
+                  border: Border.all(color: palette.outlineVariant),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: hasPoster
+                    ? PosterImage(path: imagePath, title: title)
+                    : Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: palette.surfaceContainer,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              Icons.add_photo_alternate_outlined,
+                              size: 20,
+                              color: palette.primary,
                             ),
                           ),
-                        ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Ajouter une affiche',
+                            style: GoogleFonts.oswald(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: palette.onSurface,
+                            ),
+                          ),
+                          Text(
+                            'Visible sur la carte du titre',
+                            style: GoogleFonts.oswald(
+                              fontSize: 10.5,
+                              color: palette.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ),
-                  ],
+              ),
+              if (hasPoster)
+                Positioned(
+                  right: 6,
+                  top: 6,
+                  child: Material(
+                    color: palette.surfaceLowest.withValues(alpha: 0.9),
+                    shape: const CircleBorder(),
+                    child: IconButton(
+                      tooltip: 'Retirer l’affiche',
+                      onPressed: downloading ? null : onRemove,
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 16,
+                        color: palette.error,
+                      ),
+                      constraints: const BoxConstraints.tightFor(
+                        width: 44,
+                        height: 44,
+                      ),
+                      padding: EdgeInsets.zero,
+                    ),
+                  ),
                 ),
-              ),
-            ),
+              if (downloading)
+                ColoredBox(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  child: const Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
-          const SizedBox(height: 6),
-          if (imagePath != null && imagePath!.isNotEmpty)
-            TextButton.icon(
-              onPressed: downloading ? null : onRemove,
-              icon: Icon(
-                Icons.close_rounded,
-                size: 14,
-                color: palette.error,
-              ),
-              label: Text(
-                'Retirer',
-                style: TextStyle(fontSize: 11, color: palette.error),
-              ),
-              style: TextButton.styleFrom(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(0, 26),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-            )
-          else
-            Text(
-              'Aucune affiche',
-              style: GoogleFonts.oswald(
-                fontSize: 10.5,
-                color: palette.outline,
-              ),
-            ),
-        ],
+        ),
       ),
     );
   }
@@ -11578,10 +14021,7 @@ class _TmdbSearchSheetState extends ConsumerState<_TmdbSearchSheet> {
 
   void _onChanged(String value) {
     _debounce?.cancel();
-    _debounce = Timer(
-      const Duration(milliseconds: 450),
-      () => _search(value),
-    );
+    _debounce = Timer(const Duration(milliseconds: 450), () => _search(value));
   }
 
   Future<void> _search([String? value]) async {
@@ -11664,17 +14104,14 @@ class _TmdbSearchSheetState extends ConsumerState<_TmdbSearchSheet> {
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
     return Padding(
-      padding: EdgeInsets.fromLTRB(20, 4, 20, 16 + bottomInset),
+      padding: EdgeInsets.fromLTRB(24, 4, 24, 16 + bottomInset),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             'Rechercher sur TMDB',
-            style: GoogleFonts.anton(
-              fontSize: 25,
-              color: palette.onSurface,
-            ),
+            style: GoogleFonts.anton(fontSize: 25, color: palette.onSurface),
           ),
           const SizedBox(height: 4),
           Text(
@@ -11692,10 +14129,7 @@ class _TmdbSearchSheetState extends ConsumerState<_TmdbSearchSheet> {
             onChanged: _onChanged,
             onSubmitted: _search,
             textInputAction: TextInputAction.search,
-            style: GoogleFonts.oswald(
-              fontSize: 14.5,
-              color: palette.onSurface,
-            ),
+            style: GoogleFonts.oswald(fontSize: 14.5, color: palette.onSurface),
             decoration: InputDecoration(
               hintText: 'Titre d’un film ou d’une série…',
               prefixIcon: const Icon(Icons.search_rounded, size: 20),
@@ -11808,9 +14242,7 @@ class _TmdbSearchSheetState extends ConsumerState<_TmdbSearchSheet> {
                     padding: const EdgeInsets.symmetric(vertical: 24),
                     child: Center(
                       child: Text(
-                        _searching
-                            ? 'Recherche en cours…'
-                            : 'Tapez au moins deux caractères pour lancer la recherche.',
+                        _searching ? 'Recherche en cours…' : 'Tapez au moins deux caractères pour lancer la recherche.',
                         textAlign: TextAlign.center,
                         style: GoogleFonts.oswald(
                           fontSize: 12.5,
@@ -11852,8 +14284,7 @@ class _TmdbSearchSheetState extends ConsumerState<_TmdbSearchSheet> {
                               const SizedBox(width: 12),
                               Expanded(
                                 child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.start,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
                                       result.title,
@@ -12006,6 +14437,535 @@ class ImageStorageService {
     } catch (_) {
       // Le fichier peut déjà avoir été supprimé par le système.
     }
+  }
+}
+```
+
+## `lib/services/supabase_sync_service.dart`
+
+```dart
+import 'dart:convert';
+
+import 'package:http/http.dart' show ClientException;
+import 'package:sqflite/sqflite.dart';
+import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
+
+import '../data/database/app_database.dart';
+import '../data/models/titre.dart';
+import '../data/models/user_profile.dart';
+
+class SupabaseSyncService {
+  SupabaseSyncService(this._database, this._client);
+
+  final AppDatabase _database;
+  final supabase.SupabaseClient? _client;
+  final Map<int, Future<void>> _inProgress = {};
+
+  Future<void> syncUser(int localUserId) async {
+    final existingSync = _inProgress[localUserId];
+    if (existingSync != null) return existingSync;
+    final sync = _performSync(localUserId);
+    _inProgress[localUserId] = sync;
+    try {
+      await sync;
+    } finally {
+      _inProgress.remove(localUserId);
+    }
+  }
+
+  Future<void> _performSync(int localUserId) async {
+    final client = _client;
+    if (client == null) return;
+    final db = await _database.database;
+    final profileRows = await db.query(
+      'profiles',
+      where: 'id = ?',
+      whereArgs: [localUserId],
+      limit: 1,
+    );
+    if (profileRows.isEmpty) return;
+    final profile = UserProfile.fromMap(profileRows.first);
+    final ownerId = profile.supabaseUserId;
+    if (ownerId == null || client.auth.currentUser?.id != ownerId) return;
+
+    try {
+      await _flushTombstones(db, client);
+      await _syncTitles(db, client, localUserId, ownerId);
+      await _syncLists(db, client, localUserId, ownerId);
+    } on supabase.AuthRetryableFetchException {
+      return;
+    } on ClientException {
+      return;
+    }
+  }
+
+  Future<void> recordTombstone({
+    required String entity,
+    required String? remoteId,
+    required int ownerLocalId,
+  }) async {
+    if (remoteId == null) return;
+    final db = await _database.database;
+    final owners = await db.query(
+      'profiles',
+      columns: ['supabase_user_id'],
+      where: 'id = ?',
+      whereArgs: [ownerLocalId],
+      limit: 1,
+    );
+    if (owners.isEmpty) return;
+    final ownerId = owners.first['supabase_user_id'] as String?;
+    if (ownerId == null) return;
+    await db.insert('sync_tombstones', {
+      'entity': entity,
+      'remote_id': remoteId,
+      'owner_remote_id': ownerId,
+      'deleted_at': DateTime.now().toUtc().toIso8601String(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> _flushTombstones(
+    Database db,
+    supabase.SupabaseClient client,
+  ) async {
+    final tombstones = await db.query('sync_tombstones', orderBy: 'id ASC');
+    for (final tombstone in tombstones) {
+      final entity = tombstone['entity'] as String;
+      final remoteId = tombstone['remote_id'] as String;
+      final deletedAt = tombstone['deleted_at'] as String;
+      final ownerId = tombstone['owner_remote_id'] as String;
+      final update = client
+          .from(entity)
+          .update({'deleted_at': deletedAt, 'client_updated_at': deletedAt})
+          .eq('id', remoteId);
+      if (entity == 'shared_list_items') {
+        await update;
+      } else {
+        await update.eq('owner_id', ownerId);
+      }
+      await db.delete(
+        'sync_tombstones',
+        where: 'id = ?',
+        whereArgs: [tombstone['id']],
+      );
+    }
+  }
+
+  Future<void> _syncTitles(
+    Database db,
+    supabase.SupabaseClient client,
+    int localUserId,
+    String ownerId,
+  ) async {
+    final remoteRows = await client.from('titles').select();
+    final remoteById = {for (final row in remoteRows) row['id'] as String: row};
+    final localRows = await db.query(
+      'titres',
+      where: 'user_id = ?',
+      whereArgs: [localUserId],
+    );
+
+    for (final local in localRows) {
+      final remoteId = local['remote_id'] as String?;
+      final modifiedAt = _date(local['modified_at']);
+      final remote = remoteId == null ? null : remoteById[remoteId];
+      if (remote != null &&
+          _date(remote['client_updated_at']).isAfter(modifiedAt)) {
+        await _applyRemoteTitle(db, remote, localUserId);
+        continue;
+      }
+
+      final data = Map<String, Object?>.from(Titre.fromMap(local).toJson());
+      final imagePath = data['image_path'] as String?;
+      if (imagePath != null &&
+          !imagePath.startsWith('http') &&
+          !imagePath.startsWith('assets/')) {
+        data['image_path'] = null;
+      }
+      final payload = {
+        'id': ?remoteId,
+        'owner_id': ownerId,
+        'data': data,
+        'client_updated_at': modifiedAt.toUtc().toIso8601String(),
+        'deleted_at': null,
+      };
+      if (remoteId == null || remote == null) {
+        final created = await client
+            .from('titles')
+            .insert(payload)
+            .select('id')
+            .single();
+        await db.update(
+          'titres',
+          {'remote_id': created['id']},
+          where: 'id = ?',
+          whereArgs: [local['id']],
+        );
+      } else if (modifiedAt.isAfter(_date(remote['client_updated_at']))) {
+        await client.from('titles').update(payload).eq('id', remoteId);
+      }
+    }
+
+    final refreshed = await client.from('titles').select();
+    for (final row in refreshed) {
+      final titleOwnerId = row['owner_id'] as String;
+      final localOwnerId = await _localProfileId(db, client, titleOwnerId);
+      if (localOwnerId == null) continue;
+      if (row['deleted_at'] != null) {
+        await db.delete(
+          'titres',
+          where: 'remote_id = ?',
+          whereArgs: [row['id']],
+        );
+      } else {
+        await _applyRemoteTitle(db, row, localOwnerId);
+      }
+    }
+  }
+
+  Future<void> _applyRemoteTitle(
+    Database db,
+    Map<String, dynamic> row,
+    int localUserId,
+  ) async {
+    if (row['deleted_at'] != null) {
+      await db.delete('titres', where: 'remote_id = ?', whereArgs: [row['id']]);
+      return;
+    }
+    final data = row['data'];
+    if (data is! Map) {
+      throw const FormatException('Données de titre Supabase invalides.');
+    }
+    final title = Titre.fromJson(Map<String, Object?>.from(data)).copyWith(
+      userId: localUserId,
+      imagePath: _usableImagePath(data['image_path'] as String?),
+    );
+    final existing = await db.query(
+      'titres',
+      where: 'remote_id = ?',
+      whereArgs: [row['id']],
+      limit: 1,
+    );
+    final values = title.toMap()
+      ..remove('id')
+      ..['remote_id'] = row['id']
+      ..['modified_at'] = _date(row['client_updated_at']).toIso8601String();
+    if (existing.isEmpty) {
+      await db.insert('titres', values);
+    } else {
+      await db.update(
+        'titres',
+        values,
+        where: 'id = ?',
+        whereArgs: [existing.first['id']],
+      );
+    }
+  }
+
+  Future<void> _syncLists(
+    Database db,
+    supabase.SupabaseClient client,
+    int localUserId,
+    String ownerId,
+  ) async {
+    final remoteRows = await client.from('shared_lists').select();
+    final remoteById = {for (final row in remoteRows) row['id'] as String: row};
+    final localRows = await db.query(
+      'shared_lists',
+      where: 'owner_id = ?',
+      whereArgs: [localUserId],
+    );
+    for (final local in localRows) {
+      final remoteId = local['remote_id'] as String?;
+      final modifiedAt = _date(local['modified_at']);
+      final remote = remoteId == null ? null : remoteById[remoteId];
+      if (remote != null &&
+          _date(remote['client_updated_at']).isAfter(modifiedAt)) {
+        await _applyRemoteList(db, remote, localUserId);
+      } else {
+        final payload = {
+          'id': ?remoteId,
+          'owner_id': ownerId,
+          'name': local['nom'],
+          'description': local['description'],
+          'is_public': local['is_public'] == 1,
+          'client_updated_at': modifiedAt.toUtc().toIso8601String(),
+          'deleted_at': null,
+        };
+        if (remoteId == null || remote == null) {
+          final created = await client
+              .from('shared_lists')
+              .insert(payload)
+              .select('id, share_token')
+              .single();
+          await db.update(
+            'shared_lists',
+            {'remote_id': created['id'], 'share_token': created['share_token']},
+            where: 'id = ?',
+            whereArgs: [local['id']],
+          );
+        } else if (modifiedAt.isAfter(_date(remote['client_updated_at']))) {
+          await client.from('shared_lists').update(payload).eq('id', remoteId);
+        }
+      }
+    }
+
+    final refreshedLists = await client.from('shared_lists').select();
+    for (final row in refreshedLists) {
+      final listOwnerId = row['owner_id'] as String;
+      final localOwnerId = await _localProfileId(db, client, listOwnerId);
+      if (localOwnerId == null) continue;
+      if (row['deleted_at'] != null) {
+        await db.delete(
+          'shared_lists',
+          where: 'remote_id = ?',
+          whereArgs: [row['id']],
+        );
+      } else {
+        await _applyRemoteList(db, row, localOwnerId);
+      }
+    }
+
+    final remoteItems = await client.from('shared_list_items').select();
+    final localItems = await db.rawQuery(
+      '''SELECT i.*, l.owner_id AS local_owner_id, l.remote_id AS remote_list_id
+         FROM shared_list_items i
+         INNER JOIN shared_lists l ON l.id = i.list_id
+         WHERE l.owner_id = ?''',
+      [localUserId],
+    );
+    final remoteItemsById = {
+      for (final row in remoteItems) row['id'] as String: row,
+    };
+    for (final local in localItems) {
+      final remoteId = local['remote_id'] as String?;
+      final modifiedAt = _date(local['modified_at']);
+      final remote = remoteId == null ? null : remoteItemsById[remoteId];
+      if (remote != null &&
+          _date(remote['client_updated_at']).isAfter(modifiedAt)) {
+        await _applyRemoteItem(db, remote);
+        continue;
+      }
+      final remoteListId = local['remote_list_id'] as String?;
+      if (remoteListId == null) continue;
+      final data = _cleanSnapshot(local['data'] as String);
+      final payload = {
+        'id': ?remoteId,
+        'list_id': remoteListId,
+        'data': data,
+        'added_at': local['added_at'],
+        'client_updated_at': modifiedAt.toUtc().toIso8601String(),
+        'deleted_at': null,
+      };
+      if (remoteId == null || remote == null) {
+        final created = await client
+            .from('shared_list_items')
+            .insert(payload)
+            .select('id')
+            .single();
+        await db.update(
+          'shared_list_items',
+          {'remote_id': created['id']},
+          where: 'id = ?',
+          whereArgs: [local['id']],
+        );
+      } else if (modifiedAt.isAfter(_date(remote['client_updated_at']))) {
+        await client
+            .from('shared_list_items')
+            .update(payload)
+            .eq('id', remoteId);
+      }
+    }
+
+    final refreshedItems = await client.from('shared_list_items').select();
+    for (final row in refreshedItems) {
+      if (row['deleted_at'] != null) {
+        await db.delete(
+          'shared_list_items',
+          where: 'remote_id = ?',
+          whereArgs: [row['id']],
+        );
+      } else {
+        await _applyRemoteItem(db, row);
+      }
+    }
+  }
+
+  Future<void> _applyRemoteList(
+    Database db,
+    Map<String, dynamic> row,
+    int localOwnerId,
+  ) async {
+    if (row['deleted_at'] != null) {
+      await db.delete(
+        'shared_lists',
+        where: 'remote_id = ?',
+        whereArgs: [row['id']],
+      );
+      return;
+    }
+    final values = {
+      'owner_id': localOwnerId,
+      'nom': row['name'],
+      'description': row['description'] ?? '',
+      'is_public': row['is_public'] == true ? 1 : 0,
+      'created_at': row['created_at'],
+      'remote_id': row['id'],
+      'share_token': row['share_token'],
+      'modified_at': _date(row['client_updated_at']).toIso8601String(),
+    };
+    final existing = await db.query(
+      'shared_lists',
+      where: 'remote_id = ?',
+      whereArgs: [row['id']],
+      limit: 1,
+    );
+    if (existing.isEmpty) {
+      await db.insert('shared_lists', values);
+    } else {
+      await db.update(
+        'shared_lists',
+        values,
+        where: 'id = ?',
+        whereArgs: [existing.first['id']],
+      );
+    }
+  }
+
+  Future<void> _applyRemoteItem(Database db, Map<String, dynamic> row) async {
+    if (row['deleted_at'] != null) {
+      await db.delete(
+        'shared_list_items',
+        where: 'remote_id = ?',
+        whereArgs: [row['id']],
+      );
+      return;
+    }
+    final localLists = await db.query(
+      'shared_lists',
+      where: 'remote_id = ?',
+      whereArgs: [row['list_id']],
+      limit: 1,
+    );
+    if (localLists.isEmpty) return;
+    final snapshot = row['data'];
+    if (snapshot is! Map) {
+      throw const FormatException('Élément de liste Supabase invalide.');
+    }
+    final value = jsonEncode(_cleanSnapshotMap(snapshot));
+    final values = {
+      'list_id': localLists.first['id'],
+      'data': value,
+      'added_at': row['added_at'] ?? row['client_updated_at'],
+      'remote_id': row['id'],
+      'modified_at': _date(row['client_updated_at']).toIso8601String(),
+    };
+    final existing = await db.query(
+      'shared_list_items',
+      where: 'remote_id = ?',
+      whereArgs: [row['id']],
+      limit: 1,
+    );
+    if (existing.isEmpty) {
+      await db.insert('shared_list_items', values);
+    } else {
+      await db.update(
+        'shared_list_items',
+        values,
+        where: 'id = ?',
+        whereArgs: [existing.first['id']],
+      );
+    }
+  }
+
+  Future<int?> _localProfileId(
+    Database db,
+    supabase.SupabaseClient client,
+    String remoteUserId,
+  ) async {
+    final local = await db.query(
+      'profiles',
+      columns: ['id'],
+      where: 'supabase_user_id = ?',
+      whereArgs: [remoteUserId],
+      limit: 1,
+    );
+    if (local.isNotEmpty) return local.first['id'] as int;
+    final row = await client
+        .from('profiles')
+        .select()
+        .eq('id', remoteUserId)
+        .maybeSingle();
+    if (row == null) return null;
+    final duplicate = await db.query(
+      'profiles',
+      where: 'pseudo = ? COLLATE NOCASE',
+      whereArgs: [row['pseudo']],
+      limit: 1,
+    );
+    if (duplicate.isNotEmpty) {
+      final localId = duplicate.first['id'] as int;
+      final existingRemoteId = duplicate.first['supabase_user_id'] as String?;
+      if (existingRemoteId == null) {
+        await db.update(
+          'profiles',
+          {'supabase_user_id': remoteUserId},
+          where: 'id = ?',
+          whereArgs: [localId],
+        );
+        return localId;
+      }
+      return existingRemoteId == remoteUserId ? localId : null;
+    }
+    final profile = UserProfile(
+      supabaseUserId: remoteUserId,
+      pseudo: row['pseudo'] as String,
+      passwordHash: '',
+      passwordSalt: '',
+      avatar: _usableAvatar(row['avatar'] as String?),
+      bio: row['bio'] as String? ?? '',
+      isPublic: row['is_public'] as bool? ?? true,
+      createdAt: _date(row['created_at']),
+    );
+    try {
+      return await db.insert('profiles', profile.toMap());
+    } on DatabaseException catch (error) {
+      if (!error.isUniqueConstraintError()) rethrow;
+      rethrow;
+    }
+  }
+
+  Map<String, Object?> _cleanSnapshot(String value) {
+    final decoded = jsonDecode(value);
+    if (decoded is! Map) {
+      throw const FormatException('Élément local de liste invalide.');
+    }
+    return _cleanSnapshotMap(decoded);
+  }
+
+  Map<String, Object?> _cleanSnapshotMap(Map value) {
+    final snapshot = Map<String, Object?>.from(value);
+    final imagePath = snapshot['image_path'] as String?;
+    if (imagePath != null &&
+        !imagePath.startsWith('http') &&
+        !imagePath.startsWith('assets/')) {
+      snapshot['image_path'] = null;
+    }
+    return snapshot;
+  }
+
+  String? _usableImagePath(String? path) {
+    if (path == null || path.startsWith('http') || path.startsWith('assets/')) {
+      return path;
+    }
+    return null;
+  }
+
+  String? _usableAvatar(String? path) => _usableImagePath(path);
+
+  DateTime _date(Object? value) {
+    return DateTime.tryParse(value as String? ?? '') ??
+        DateTime.fromMillisecondsSinceEpoch(0);
   }
 }
 ```
@@ -12421,11 +15381,20 @@ class PrimaryActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final verticalPadding = ((height - 24) / 2).clamp(0.0, 14.0);
     final button = SizedBox(
       height: height,
       width: expand ? double.infinity : null,
       child: ElevatedButton(
         onPressed: loading ? null : onPressed,
+        style: ElevatedButton.styleFrom(
+          minimumSize: Size(0, height),
+          padding: EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: verticalPadding,
+          ),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
         child: loading
             ? const SizedBox(
                 width: 20,
@@ -12474,11 +15443,20 @@ class SecondaryActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final verticalPadding = ((height - 24) / 2).clamp(0.0, 14.0);
     return SizedBox(
       height: height,
       width: double.infinity,
       child: OutlinedButton(
         onPressed: onPressed,
+        style: OutlinedButton.styleFrom(
+          minimumSize: Size(0, height),
+          padding: EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: verticalPadding,
+          ),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           mainAxisSize: MainAxisSize.min,
@@ -12559,25 +15537,33 @@ import 'package:google_fonts/google_fonts.dart';
 import '../core/app_palette.dart';
 
 class FieldLabel extends StatelessWidget {
-  const FieldLabel(this.label, {super.key, this.required = false});
+  const FieldLabel(
+    this.label, {
+    super.key,
+    this.required = false,
+    this.color,
+    this.bottomSpacing = 8,
+  });
 
   final String label;
   final bool required;
+  final Color? color;
+  final double bottomSpacing;
 
   @override
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: EdgeInsets.only(bottom: bottomSpacing),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
             label,
             style: GoogleFonts.oswald(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: palette.onSurfaceVariant,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: color ?? palette.onSurfaceVariant,
             ),
           ),
           if (required)
@@ -12586,7 +15572,7 @@ class FieldLabel extends StatelessWidget {
               style: GoogleFonts.oswald(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
-                color: palette.secondary,
+                color: BrandColors.pink,
               ),
             ),
         ],
@@ -12614,12 +15600,19 @@ class AppTextField extends StatelessWidget {
     this.readOnly = false,
     this.onTap,
     this.inputFormatters,
+    this.autofillHints,
+    this.autocorrect = true,
+    this.enableSuggestions = true,
     this.textCapitalization = TextCapitalization.sentences,
     this.autofocus = false,
     this.focusNode,
     this.fillColor,
     this.contentPadding,
     this.textStyle,
+    this.labelColor,
+    this.labelGap = 8,
+    this.underline = false,
+    this.hintFontSize,
   });
 
   final TextEditingController? controller;
@@ -12638,12 +15631,19 @@ class AppTextField extends StatelessWidget {
   final bool readOnly;
   final VoidCallback? onTap;
   final List<TextInputFormatter>? inputFormatters;
+  final Iterable<String>? autofillHints;
+  final bool autocorrect;
+  final bool enableSuggestions;
   final TextCapitalization textCapitalization;
   final bool autofocus;
   final FocusNode? focusNode;
   final Color? fillColor;
   final EdgeInsets? contentPadding;
   final TextStyle? textStyle;
+  final Color? labelColor;
+  final double labelGap;
+  final bool underline;
+  final double? hintFontSize;
 
   @override
   Widget build(BuildContext context) {
@@ -12651,7 +15651,8 @@ class AppTextField extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (label != null) FieldLabel(label!),
+        if (label != null)
+          FieldLabel(label!, color: labelColor, bottomSpacing: labelGap),
         TextFormField(
           controller: controller,
           keyboardType: keyboardType,
@@ -12665,21 +15666,47 @@ class AppTextField extends StatelessWidget {
           readOnly: readOnly,
           onTap: onTap,
           inputFormatters: inputFormatters,
+          autofillHints: autofillHints,
+          autocorrect: autocorrect,
+          enableSuggestions: enableSuggestions,
           textCapitalization: textCapitalization,
           autofocus: autofocus,
           focusNode: focusNode,
-          style: textStyle ??
-              GoogleFonts.oswald(
-                fontSize: 15,
-                color: palette.onSurface,
-              ),
+          style:
+              textStyle ??
+              GoogleFonts.oswald(fontSize: 15, color: palette.onSurface),
           decoration: InputDecoration(
             hintText: hint,
-            prefixIcon:
-                prefixIcon == null ? null : Icon(prefixIcon, size: 20),
+            isDense: underline,
+            suffixIconConstraints: underline
+                ? const BoxConstraints.tightFor(width: 36, height: 36)
+                : null,
+            hintStyle: hintFontSize == null
+                ? null
+                : GoogleFonts.oswald(
+                    fontSize: hintFontSize,
+                    color: palette.outline,
+                  ),
+            prefixIcon: prefixIcon == null ? null : Icon(prefixIcon, size: 20),
             suffixIcon: suffix,
-            fillColor: fillColor,
+            filled: underline ? false : null,
+            fillColor: underline ? Colors.transparent : fillColor,
             contentPadding: contentPadding,
+            border: underline
+                ? UnderlineInputBorder(
+                    borderSide: BorderSide(color: palette.outlineVariant),
+                  )
+                : null,
+            enabledBorder: underline
+                ? UnderlineInputBorder(
+                    borderSide: BorderSide(color: palette.outlineVariant),
+                  )
+                : null,
+            focusedBorder: underline
+                ? UnderlineInputBorder(
+                    borderSide: BorderSide(color: palette.primary),
+                  )
+                : null,
           ),
         ),
       ],
@@ -12828,10 +15855,12 @@ class AuthHero extends StatelessWidget {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 colors: [
-                  (isDark ? Colors.black : Colors.white)
-                      .withValues(alpha: isDark ? 0.42 : 0.28),
-                  (isDark ? Colors.black : Colors.white)
-                      .withValues(alpha: isDark ? 0.18 : 0.10),
+                  (isDark ? Colors.black : Colors.white).withValues(
+                    alpha: isDark ? 0.42 : 0.28,
+                  ),
+                  (isDark ? Colors.black : Colors.white).withValues(
+                    alpha: isDark ? 0.18 : 0.10,
+                  ),
                   palette.background.withValues(alpha: 0.55),
                   palette.background,
                 ],
@@ -12850,10 +15879,12 @@ class RememberMeTile extends StatelessWidget {
     super.key,
     required this.value,
     required this.onChanged,
+    this.compact = false,
   });
 
   final bool value;
   final ValueChanged<bool> onChanged;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -12862,12 +15893,12 @@ class RememberMeTile extends StatelessWidget {
       onTap: () => onChanged(!value),
       borderRadius: BorderRadius.circular(8),
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
+        padding: EdgeInsets.symmetric(vertical: compact ? 4 : 2),
         child: Row(
           children: [
             SizedBox(
-              width: 24,
-              height: 24,
+              width: compact ? 16 : 24,
+              height: compact ? 16 : 24,
               child: Checkbox(
                 value: value,
                 onChanged: (next) => onChanged(next ?? false),
@@ -12875,12 +15906,12 @@ class RememberMeTile extends StatelessWidget {
                 visualDensity: VisualDensity.compact,
               ),
             ),
-            const SizedBox(width: 10),
+            SizedBox(width: compact ? 8 : 10),
             Expanded(
               child: Text(
                 'Se souvenir de moi',
                 style: GoogleFonts.oswald(
-                  fontSize: 13.5,
+                  fontSize: compact ? 14 : 13.5,
                   fontWeight: FontWeight.w400,
                   color: palette.onSurfaceVariant,
                 ),
@@ -12909,8 +15940,8 @@ class AuthDividerLabel extends StatelessWidget {
           child: Text(
             label,
             style: GoogleFonts.oswald(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w500,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
               color: palette.onSurfaceVariant,
             ),
           ),
@@ -13821,12 +16852,14 @@ class SectionHeader extends StatelessWidget {
     this.trailing,
     this.onTrailingTap,
     this.padding = const EdgeInsets.only(top: 26, bottom: 12),
+    this.compact = false,
   });
 
   final String title;
   final String? trailing;
   final VoidCallback? onTrailingTap;
   final EdgeInsets padding;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -13838,11 +16871,17 @@ class SectionHeader extends StatelessWidget {
           Expanded(
             child: Text(
               title,
-              style: GoogleFonts.anton(
-                fontSize: 21,
-                height: 1.15,
-                color: palette.onSurface,
-              ),
+              style: compact
+                  ? GoogleFonts.oswald(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: palette.secondary,
+                    )
+                  : GoogleFonts.anton(
+                      fontSize: 21,
+                      height: 1.15,
+                      color: palette.onSurface,
+                    ),
             ),
           ),
           if (trailing != null)
@@ -13850,10 +16889,7 @@ class SectionHeader extends StatelessWidget {
               onTap: onTrailingTap,
               borderRadius: BorderRadius.circular(6),
               child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 4,
-                  vertical: 3,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
                 child: Text(
                   trailing!,
                   style: GoogleFonts.oswald(
@@ -13912,8 +16948,8 @@ class SectionCard extends StatelessWidget {
       margin: margin,
       padding: padding,
       decoration: BoxDecoration(
-        color: palette.surfaceLowest,
-        borderRadius: BorderRadius.circular(14),
+        color: AppPalette.cardSurface(context),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: palette.outlineVariant),
       ),
       child: child,
@@ -14681,10 +17717,10 @@ class StatCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = AppPalette.of(context);
     return Container(
-      padding: EdgeInsets.all(compact ? 12 : 14),
+      padding: EdgeInsets.all(compact ? 12 : 16),
       decoration: BoxDecoration(
-        color: palette.surfaceLowest,
-        borderRadius: BorderRadius.circular(14),
+        color: AppPalette.cardSurface(context),
+        borderRadius: BorderRadius.circular(12),
         border: Border.all(color: palette.outlineVariant),
       ),
       child: Column(
@@ -14698,7 +17734,7 @@ class StatCard extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: GoogleFonts.oswald(
-                    fontSize: compact ? 11.5 : 12.5,
+                    fontSize: compact ? 12 : 14,
                     fontWeight: FontWeight.w500,
                     color: palette.onSurfaceVariant,
                   ),
@@ -14707,13 +17743,13 @@ class StatCard extends StatelessWidget {
               Icon(icon, size: compact ? 15 : 17, color: accent),
             ],
           ),
-          SizedBox(height: compact ? 8 : 10),
+          SizedBox(height: compact ? 6 : 8),
           Text(
             value,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: GoogleFonts.anton(
-              fontSize: compact ? 22 : 27,
+              fontSize: compact ? 24 : 28,
               height: 1,
               color: label.toLowerCase().contains('note')
                   ? accent
@@ -14726,7 +17762,7 @@ class StatCard extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: GoogleFonts.oswald(
-              fontSize: compact ? 10.5 : 11.5,
+              fontSize: compact ? 12 : 14,
               color: palette.onSurfaceVariant,
             ),
           ),
@@ -14746,7 +17782,6 @@ import 'package:google_fonts/google_fonts.dart';
 import '../core/app_palette.dart';
 import '../data/models/titre.dart';
 import 'poster_image.dart';
-import 'star_rating.dart';
 
 class TitreCard extends StatelessWidget {
   const TitreCard({
@@ -14767,10 +17802,7 @@ class TitreCard extends StatelessWidget {
     final palette = AppPalette.of(context);
     final tag = 'titre-poster-${titre.id ?? titre.nom}';
 
-    Widget poster = PosterImage(
-      path: titre.imagePath,
-      title: titre.nom,
-    );
+    Widget poster = PosterImage(path: titre.imagePath, title: titre.nom);
     if (hero) {
       poster = Hero(tag: tag, child: poster);
     }
@@ -14779,21 +17811,22 @@ class TitreCard extends StatelessWidget {
       button: true,
       label: '${titre.nom}, ${titre.typeLabel}, ${titre.annee}',
       child: Material(
-        color: palette.surfaceLowest,
-        borderRadius: BorderRadius.circular(12),
+        color: AppPalette.cardSurface(context),
+        borderRadius: BorderRadius.circular(8),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
           onLongPress: onLongPress,
           child: Container(
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(8),
               border: Border.all(color: palette.outlineVariant),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
+                AspectRatio(
+                  aspectRatio: 4 / 3,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -14810,39 +17843,45 @@ class TitreCard extends StatelessWidget {
                         Positioned(
                           right: 8,
                           top: 8,
-                          child: RatingPill(note: titre.note!, compact: true),
+                          child: _PosterRatingBadge(
+                            note: titre.note!,
+                            palette: palette,
+                          ),
                         ),
                     ],
                   ),
                 ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 9, 10, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        titre.nom,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.anton(
-                          fontSize: 17,
-                          height: 1.08,
-                          letterSpacing: 0.1,
-                          color: palette.onSurface,
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          titre.nom,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.anton(
+                            fontSize: 16,
+                            height: 20 / 16,
+                            color: palette.onSurface,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        titre.subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: GoogleFonts.oswald(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w400,
-                          color: palette.onSurfaceVariant,
+                        const SizedBox(height: 4),
+                        Text(
+                          titre.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: GoogleFonts.oswald(
+                            fontSize: 14,
+                            height: 20 / 14,
+                            fontWeight: FontWeight.w400,
+                            color: palette.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -14863,37 +17902,912 @@ class _TypeBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3.5),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
-        color: palette.surfaceLowest.withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: palette.outlineVariant),
-        boxShadow: [
-          BoxShadow(
-            color: palette.shadow,
-            blurRadius: 5,
-            offset: const Offset(0, 1),
-          ),
-        ],
+        color: palette.surface.withValues(alpha: 0.9),
+        borderRadius: BorderRadius.circular(999),
       ),
       child: Text(
         label,
         style: GoogleFonts.oswald(
-          fontSize: 10.5,
+          fontSize: 12,
+          height: 16 / 12,
           fontWeight: FontWeight.w600,
-          letterSpacing: 0.1,
           color: palette.onSurface,
-          height: 1.1,
+          fontFeatures: const [FontFeature.tabularFigures()],
         ),
+      ),
+    );
+  }
+}
+
+class _PosterRatingBadge extends StatelessWidget {
+  const _PosterRatingBadge({required this.note, required this.palette});
+
+  final double note;
+  final AppPalette palette;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = note == note.roundToDouble()
+        ? note.toStringAsFixed(0)
+        : note.toStringAsFixed(1);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: palette.surface.withValues(alpha: 0.9),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.star_rounded, size: 14, color: palette.star),
+          const SizedBox(width: 4),
+          Text(
+            '$label/5',
+            style: GoogleFonts.oswald(
+              fontSize: 12,
+              height: 16 / 12,
+              fontWeight: FontWeight.w600,
+              color: palette.onSurface,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 ```
 
+## `test/app_buttons_test.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:showflix/core/app_theme.dart';
+import 'package:showflix/widgets/app_buttons.dart';
+
+void main() {
+  setUp(() {
+    GoogleFonts.config.allowRuntimeFetching = false;
+  });
+
+  testWidgets('compact action buttons keep their labels within the button', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark(),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 164,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  PrimaryActionButton(
+                    label: 'Avatar',
+                    icon: Icons.photo_camera_outlined,
+                    height: 40,
+                    onPressed: () {},
+                  ),
+                  SecondaryActionButton(
+                    label: 'Partager',
+                    icon: Icons.ios_share_rounded,
+                    height: 40,
+                    onPressed: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final primaryRect = tester.getRect(find.byType(ElevatedButton));
+    final primaryLabelRect = tester.getRect(find.text('Avatar'));
+    final secondaryRect = tester.getRect(find.byType(OutlinedButton));
+    final secondaryLabelRect = tester.getRect(find.text('Partager'));
+    final primaryStyle = tester
+        .widget<ElevatedButton>(find.byType(ElevatedButton))
+        .style!;
+    final secondaryStyle = tester
+        .widget<OutlinedButton>(find.byType(OutlinedButton))
+        .style!;
+
+    expect(primaryRect.height, 40);
+    expect(primaryStyle.padding!.resolve({})!.vertical, lessThanOrEqualTo(16));
+    expect(primaryLabelRect.top, greaterThanOrEqualTo(primaryRect.top));
+    expect(primaryLabelRect.bottom, lessThanOrEqualTo(primaryRect.bottom));
+    expect(secondaryRect.height, 40);
+    expect(
+      secondaryStyle.padding!.resolve({})!.vertical,
+      lessThanOrEqualTo(16),
+    );
+    expect(secondaryLabelRect.top, greaterThanOrEqualTo(secondaryRect.top));
+    expect(secondaryLabelRect.bottom, lessThanOrEqualTo(secondaryRect.bottom));
+    expect(tester.takeException(), isNull);
+  });
+}
+```
+
+## `test/avatar_picker_screen_test.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:showflix/core/app_theme.dart';
+import 'package:showflix/screens/auth/avatar_picker_screen.dart';
+import 'package:showflix/widgets/avatar_view.dart';
+
+void main() {
+  setUp(() {
+    GoogleFonts.config.allowRuntimeFetching = false;
+  });
+
+  testWidgets(
+    'avatar selection updates the preview and list action continues',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final router = GoRouter(
+        initialLocation: '/avatar',
+        routes: [
+          GoRoute(
+            path: '/avatar',
+            builder: (context, state) =>
+                const AvatarPickerScreen(source: 'signup'),
+          ),
+          GoRoute(
+            path: '/accueil',
+            builder: (context, state) => const Scaffold(body: Text('Ma liste')),
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp.router(
+            theme: AppTheme.light(),
+            darkTheme: AppTheme.dark(),
+            routerConfig: router,
+          ),
+        ),
+      );
+
+      expect(find.text('Choisissez votre avatar'), findsOneWidget);
+      expect(find.byTooltip('Avatar Néon Violet'), findsOneWidget);
+      expect(find.byTooltip('Avatar Musique & Ciné'), findsOneWidget);
+      expect(find.byTooltip('Avatar Chat Cinéphile'), findsOneWidget);
+      expect(find.byTooltip('Avatar Astronaute'), findsOneWidget);
+      expect(find.byTooltip('Avatar Réalisateur'), findsOneWidget);
+      expect(find.byTooltip('Avatar Robot Popcorn'), findsOneWidget);
+
+      final previewFinder = find.byKey(
+        const ValueKey('selected-avatar-preview'),
+      );
+      expect(
+        tester.widget<AvatarView>(previewFinder).avatar,
+        'assets/avatars/avatar_4.png',
+      );
+
+      await tester.tap(find.byTooltip('Avatar Astronaute'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<AvatarView>(previewFinder).avatar,
+        'assets/avatars/avatar_3.png',
+      );
+
+      await tester.tap(find.text('Accéder à ma liste'));
+      await tester.pumpAndSettle();
+      expect(find.text('Ma liste'), findsOneWidget);
+    },
+  );
+}
+```
+
+## `test/login_screen_test.dart`
+
+```dart
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:showflix/core/app_router.dart';
+import 'package:showflix/core/app_theme.dart';
+import 'package:showflix/data/models/app_settings.dart';
+import 'package:showflix/data/models/titre.dart';
+import 'package:showflix/data/models/user_profile.dart';
+import 'package:showflix/providers/app_providers.dart';
+import 'package:showflix/providers/auth_provider.dart';
+import 'package:showflix/providers/settings_provider.dart';
+import 'package:showflix/providers/titres_provider.dart';
+import 'package:showflix/screens/auth/login_transition_screen.dart';
+import 'package:showflix/screens/auth/login_screen.dart';
+import 'package:showflix/screens/titles/titles_list_screen.dart';
+import 'package:showflix/widgets/avatar_view.dart';
+
+void main() {
+  setUp(() {
+    GoogleFonts.config.allowRuntimeFetching = false;
+  });
+
+  testWidgets('shows the profile loading transition before opening the home', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final profile = UserProfile(
+      id: 1,
+      pseudo: 'Camille',
+      passwordHash: 'hash',
+      passwordSalt: 'salt',
+      avatar: 'assets/avatars/avatar_1.png',
+      createdAt: DateTime(2026),
+    );
+    final loginCompleter = Completer<void>();
+    final container = ProviderContainer(
+      overrides: [
+        authProvider.overrideWith(() => _TestAuthNotifier(loginCompleter)),
+        profilesProvider.overrideWith((ref) async => [profile]),
+        settingsProvider.overrideWith(_TestSettingsNotifier.new),
+        titresProvider.overrideWith(_EmptyTitresNotifier.new),
+      ],
+    );
+    final router = container.read(routerProvider);
+    addTearDown(() {
+      router.dispose();
+      container.dispose();
+    });
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          routerConfig: router,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(AvatarView).first);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'secret');
+    await tester.ensureVisible(find.text('Se connecter'));
+    await tester.tap(find.text('Se connecter'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(router.state.matchedLocation, '/connexion');
+    expect(find.byType(LoginTransitionScreen), findsOneWidget);
+    expect(find.byType(AvatarView), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+    loginCompleter.complete();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+
+    expect(router.state.matchedLocation, '/accueil');
+    expect(find.byType(LoginTransitionScreen), findsNothing);
+    expect(find.byType(TitlesListScreen), findsOneWidget);
+  });
+
+  testWidgets('profile tile displays the saved avatar asset', (tester) async {
+    final profile = UserProfile(
+      id: 1,
+      pseudo: 'Scarlett',
+      passwordHash: '',
+      passwordSalt: '',
+      avatar: 'assets/avatars/avatar_4.png',
+      createdAt: DateTime(2026),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.dark(),
+        home: Scaffold(
+          body: Center(
+            child: ProfileChoiceTile(profile: profile, width: 96, onTap: () {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final image = tester.widget<Image>(find.byType(Image));
+    expect(
+      (image.image as AssetImage).assetName,
+      'assets/avatars/avatar_4.png',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('offers pseudonym login for an account on another device', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(430, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final container = ProviderContainer(
+      overrides: [
+        profilesProvider.overrideWith((ref) async => const []),
+        settingsProvider.overrideWith(_TestSettingsNotifier.new),
+        titresProvider.overrideWith(_EmptyTitresNotifier.new),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(theme: AppTheme.light(), home: const LoginScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final remoteLoginButton = find.text(
+      'J’ai déjà un compte sur un autre appareil',
+    );
+    await tester.ensureVisible(remoteLoginButton);
+    await tester.tap(remoteLoginButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Connexion multi-appareils'), findsOneWidget);
+    expect(find.text('Pseudonyme'), findsOneWidget);
+    expect(find.text('Mot de passe'), findsOneWidget);
+  });
+}
+
+class _TestAuthNotifier extends AuthNotifier {
+  _TestAuthNotifier(this.loginCompleter);
+
+  final Completer<void> loginCompleter;
+
+  @override
+  UserProfile? build() => null;
+
+  @override
+  Future<UserProfile> login({
+    required UserProfile profile,
+    required String password,
+    required bool rememberMe,
+  }) async {
+    await loginCompleter.future;
+    state = profile;
+    return profile;
+  }
+}
+
+class _TestSettingsNotifier extends SettingsNotifier {
+  @override
+  AppSettings build() => const AppSettings();
+
+  @override
+  Future<void> applyFromProfile(UserProfile profile) async {}
+}
+
+class _EmptyTitresNotifier extends TitresNotifier {
+  @override
+  Future<List<Titre>> build() async => const [];
+}
+```
+
+## `test/register_screen_test.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:showflix/core/app_theme.dart';
+import 'package:showflix/core/app_router.dart';
+import 'package:showflix/data/database/app_database.dart';
+import 'package:showflix/data/models/titre.dart';
+import 'package:showflix/data/models/user_profile.dart';
+import 'package:showflix/data/repositories/auth_repository.dart';
+import 'package:showflix/providers/app_providers.dart';
+import 'package:showflix/providers/titres_provider.dart';
+import 'package:showflix/screens/auth/register_screen.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  setUp(() {
+    GoogleFonts.config.allowRuntimeFetching = false;
+  });
+
+  testWidgets('signup toggles password visibility and reports invalid fields', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final router = GoRouter(
+      initialLocation: '/register',
+      routes: [
+        GoRoute(
+          path: '/register',
+          builder: (context, state) => const SignupScreen(),
+        ),
+        GoRoute(
+          path: '/login',
+          builder: (context, state) => const Scaffold(body: Text('Connexion')),
+        ),
+        GoRoute(
+          path: '/avatar',
+          builder: (context, state) => const Scaffold(body: Text('Avatar')),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp.router(
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          routerConfig: router,
+        ),
+      ),
+    );
+
+    expect(find.text('Créer un compte'), findsOneWidget);
+    final passwordField = find.byType(TextField).last;
+    expect(tester.widget<TextField>(passwordField).obscureText, isTrue);
+
+    await tester.tap(find.byTooltip('Afficher le mot de passe'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(passwordField).obscureText, isFalse);
+
+    await tester.ensureVisible(find.text('Commencer sur ShowFlix'));
+    await tester.tap(find.text('Commencer sur ShowFlix'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(
+        'Complétez tous les champs (mot de passe de 6 caractères minimum).',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('successful signup opens avatar selection before the list', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    SharedPreferences.setMockInitialValues({});
+    final preferences = await SharedPreferences.getInstance();
+    final container = ProviderContainer(
+      overrides: [
+        sharedPreferencesProvider.overrideWithValue(preferences),
+        authRepositoryProvider.overrideWithValue(_TestAuthRepository()),
+        titresProvider.overrideWith(_TestTitresNotifier.new),
+      ],
+    );
+    addTearDown(container.dispose);
+    final router = container.read(routerProvider);
+    router.go('/register');
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          routerConfig: router,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField).first, 'Erza');
+    await tester.enterText(find.byType(TextField).last, '123456');
+    await tester.tap(find.text('Commencer sur ShowFlix'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Choisissez votre avatar'), findsOneWidget);
+    expect(router.routerDelegate.currentConfiguration.uri.path, '/avatar');
+  });
+}
+
+class _TestAuthRepository extends AuthRepository {
+  _TestAuthRepository() : super(AppDatabase.instance);
+
+  @override
+  Future<UserProfile> register({
+    required String pseudo,
+    required String password,
+    required bool rememberMe,
+    bool darkMode = true,
+  }) async {
+    return UserProfile(
+      id: 1,
+      pseudo: pseudo,
+      passwordHash: 'hash',
+      passwordSalt: 'salt',
+      rememberMe: rememberMe,
+      darkMode: darkMode,
+      createdAt: DateTime(2026),
+    );
+  }
+}
+
+class _TestTitresNotifier extends TitresNotifier {
+  @override
+  Future<List<Titre>> build() async => const [];
+}
+```
+
+## `test/titles_list_screen_test.dart`
+
+```dart
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:showflix/core/app_palette.dart';
+import 'package:showflix/core/app_theme.dart';
+import 'package:showflix/data/models/titre.dart';
+import 'package:showflix/providers/titres_provider.dart';
+import 'package:showflix/screens/titles/titles_list_screen.dart';
+import 'package:showflix/widgets/titre_card.dart';
+
+void main() {
+  setUp(() {
+    GoogleFonts.config.allowRuntimeFetching = false;
+  });
+
+  testWidgets('filters, search, sharing, and roulette use the current list', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [titresProvider.overrideWith(_FixtureTitresNotifier.new)],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          home: const TitlesListScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('2 titres'), findsOneWidget);
+    expect(find.text('Severance'), findsOneWidget);
+    expect(find.text('2h 36m à voir'), findsOneWidget);
+    expect(tester.getSize(find.byType(TextField).first).height, 44);
+
+    await tester.tap(find.byTooltip('Filtrer par genre'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Science-Fiction').last);
+    await tester.pumpAndSettle();
+
+    expect(find.text('1 titre'), findsOneWidget);
+    expect(find.text('Severance'), findsOneWidget);
+    expect(find.text('Past Lives'), findsNothing);
+
+    await tester.tap(find.byTooltip('Filtrer par genre'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tous').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'past');
+    await tester.pumpAndSettle();
+    expect(find.text('Past Lives'), findsOneWidget);
+    expect(find.text('Severance'), findsNothing);
+
+    await tester.tap(find.byTooltip('Partager ma liste'));
+    await tester.pumpAndSettle();
+    expect(find.text('Partager ma liste'), findsOneWidget);
+    expect(find.text('3 titres'), findsOneWidget);
+    await tester.tap(find.text('À voir').last);
+    await tester.pumpAndSettle();
+    expect(find.text('2 titres'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Fermer le partage'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Qu'est-ce qu'on regarde ce soir ?"));
+    await tester.pumpAndSettle();
+    expect(find.text('Suggestion de ce soir'), findsOneWidget);
+    expect(find.text('Relancer'), findsOneWidget);
+    expect(find.text('Voir la fiche'), findsOneWidget);
+  });
+
+  testWidgets('roulette opens the selected title after closing its dialog', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final router = GoRouter(
+      initialLocation: '/accueil',
+      routes: [
+        ShellRoute(
+          builder: (context, state, child) => Scaffold(body: child),
+          routes: [
+            GoRoute(
+              path: '/accueil',
+              builder: (context, state) => const TitlesListScreen(),
+            ),
+          ],
+        ),
+        GoRoute(
+          path: '/titre/:id',
+          builder: (context, state) => Scaffold(
+            body: Center(
+              child: Text('Fiche titre ${state.pathParameters['id']}'),
+            ),
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [titresProvider.overrideWith(_FixtureTitresNotifier.new)],
+        child: MaterialApp.router(
+          theme: AppTheme.light(),
+          routerConfig: router,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text("Qu'est-ce qu'on regarde ce soir ?"));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Voir la fiche'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is Text && widget.data?.startsWith('Fiche titre ') == true,
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('starts with an empty title list', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [titresProvider.overrideWith(_EmptyTitresNotifier.new)],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          home: const TitlesListScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('0 titre'), findsOneWidget);
+    expect(find.text('0m à voir'), findsOneWidget);
+    expect(
+      find.text('Aucun titre dans ce genre pour le moment.'),
+      findsOneWidget,
+    );
+    expect(find.byType(TitreCard), findsNothing);
+  });
+
+  testWidgets('list cards use the dark theme container surface', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [titresProvider.overrideWith(_FixtureTitresNotifier.new)],
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          themeMode: ThemeMode.dark,
+          home: const TitlesListScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final card = find.byType(TitreCard).first;
+    final cardSurface = tester.widget<Material>(
+      find.descendant(of: card, matching: find.byType(Material)).first,
+    );
+    expect(cardSurface.color, AppPalette.dark.surfaceLow);
+    expect(find.text('2h 36m à voir'), findsOneWidget);
+  });
+}
+
+class _FixtureTitresNotifier extends TitresNotifier {
+  @override
+  Future<List<Titre>> build() async => [
+    Titre(
+      id: 1,
+      userId: 1,
+      nom: 'Severance',
+      type: TitreType.serie,
+      genres: const ['Science-Fiction'],
+      annee: 2022,
+      duree: 50,
+      plateforme: 'Apple TV+',
+      dateAjout: DateTime(2026, 1, 1),
+    ),
+    Titre(
+      id: 2,
+      userId: 1,
+      nom: 'Past Lives',
+      type: TitreType.film,
+      genres: const ['Drame'],
+      annee: 2023,
+      duree: 106,
+      plateforme: 'Canal+',
+      dateAjout: DateTime(2026, 1, 2),
+    ),
+    Titre(
+      id: 3,
+      userId: 1,
+      nom: 'Dune : Deuxième Partie',
+      type: TitreType.film,
+      genres: const ['Science-Fiction'],
+      annee: 2024,
+      duree: 166,
+      plateforme: 'Canal+',
+      vu: true,
+      note: 5,
+      dateAjout: DateTime(2026, 1, 3),
+    ),
+  ];
+}
+
+class _EmptyTitresNotifier extends TitresNotifier {
+  @override
+  Future<List<Titre>> build() async => const [];
+}
+```
+
+## `test/titres_provider_test.dart`
+
+```dart
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:showflix/data/models/titre.dart';
+import 'package:showflix/data/models/user_profile.dart';
+import 'package:showflix/data/repositories/titre_repository.dart';
+import 'package:showflix/providers/app_providers.dart';
+import 'package:showflix/providers/auth_provider.dart';
+import 'package:showflix/providers/titres_provider.dart';
+
+void main() {
+  test(
+    'adding a title without a poster updates the list immediately',
+    () async {
+      final repository = _TitreRepository();
+      final container = ProviderContainer(
+        overrides: [
+          authProvider.overrideWith(_AuthenticatedNotifier.new),
+          titreRepositoryProvider.overrideWithValue(repository),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(titresProvider.future);
+      final titre = Titre(
+        userId: 1,
+        nom: 'Sans affiche',
+        type: TitreType.film,
+        genres: const ['Drame'],
+        annee: 2026,
+        duree: 90,
+        plateforme: 'Autre',
+        dateAjout: DateTime(2026),
+      );
+
+      await container.read(titresProvider.notifier).add(titre);
+
+      final titles = container.read(titresProvider).requireValue;
+      expect(titles.single.nom, 'Sans affiche');
+      expect(titles.single.imagePath, isNull);
+      expect(repository.getAllCalls, 1);
+    },
+  );
+}
+
+class _AuthenticatedNotifier extends AuthNotifier {
+  @override
+  UserProfile? build() => UserProfile(
+    id: 1,
+    pseudo: 'Test',
+    passwordHash: 'hash',
+    passwordSalt: 'salt',
+    createdAt: DateTime(2026),
+  );
+}
+
+class _TitreRepository implements TitreRepository {
+  int getAllCalls = 0;
+
+  @override
+  Future<List<Titre>> getAll(int userId) async {
+    getAllCalls++;
+    return const [];
+  }
+
+  @override
+  Future<Titre> insert(Titre titre) async => titre.copyWith(id: 1);
+
+  @override
+  Future<Titre?> getById(int id, int userId) async => null;
+
+  @override
+  Future<void> update(Titre titre) async {}
+
+  @override
+  Future<void> delete(int id, int userId) async {}
+
+  @override
+  Future<bool> hasDuplicate({
+    required int userId,
+    required String nom,
+    required int annee,
+    int? tmdbId,
+  }) async => false;
+
+  @override
+  Future<bool> importTitre(Titre source, int userId) async => false;
+
+  @override
+  Future<void> deleteAllForUser(int userId) async {}
+}
+```
+
 ## `test/widget_test.dart`
 
 ```dart
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:showflix/core/formatters.dart';
 import 'package:showflix/core/text_utils.dart';
@@ -14931,8 +18845,11 @@ void main() {
 
   test('formatDuration formate les heures et minutes', () {
     expect(formatDuration(45), '45m');
-    expect(formatDuration(120), '2h');
+    expect(formatDuration(120), '2h 00m');
     expect(formatDuration(135), '2h 15m');
+    expect(formatTotalDuration(0), '0m');
+    expect(formatTotalDuration(5), '5m');
+    expect(formatTotalDuration(466), '7h 46m');
   });
 
   test('normalizeText ignore les accents et la casse', () {
@@ -14967,13 +18884,30 @@ void main() {
 
     final filtered = applyTitreQuery(
       titres,
-      const TitreQuery(
-        sort: TitreSort.year,
-        genres: {'Drame'},
-        search: 'bat',
-      ),
+      const TitreQuery(sort: TitreSort.year, genres: {'Drame'}, search: 'bat'),
     );
     expect(filtered.single.nom, 'Batman');
+  });
+
+  test('révéler un titre ajouté réinitialise recherche et filtres', () {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+
+    final queryNotifier = container.read(titreQueryProvider.notifier);
+    queryNotifier.setSearch('dune');
+    queryNotifier.toggleGenre('Drame');
+    queryNotifier.setSeen(false);
+
+    queryNotifier.reveal(true);
+
+    final query = container.read(titreQueryProvider);
+    expect(query.seen, isTrue);
+    expect(query.search, isEmpty);
+    expect(query.genres, isEmpty);
+
+    final before = container.read(listRevealProvider);
+    container.read(listRevealProvider.notifier).reveal();
+    expect(container.read(listRevealProvider), before + 1);
   });
 }
 ```
