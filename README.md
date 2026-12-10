@@ -210,27 +210,43 @@ flutter run -d chrome
 La recherche TMDB est **facultative** : sans clé, l’application fonctionne
 entièrement en saisie manuelle.
 
-Trois possibilités :
+### Fichier local `keys.json` (recommandé)
 
-1. **Au lancement** (clé API v3) :
+Créer à la racine du projet un fichier `keys.json`, **ignoré par Git** :
+
+```json
+{
+  "TMDB_API_KEY": "votre_cle"
+}
+```
+
+Puis compiler en référençant ce fichier :
+
+```bash
+flutter run -d 162742564B005331 --dart-define-from-file=keys.json
+```
+
+Le fichier peut aussi contenir `TMDB_READ_TOKEN` (jeton Bearer, prioritaire
+sur la clé v3) ainsi que `SUPABASE_URL` et `SUPABASE_PUBLISHABLE_KEY`.
+Vérifier qu’il reste hors du dépôt avec `git check-ignore keys.json`.
+
+### Autres possibilités
+
+1. **En argument** (déconseillé : la clé apparaît dans l’historique du shell) :
 
    ```bash
    flutter run -d 162742564B005331 --dart-define=TMDB_API_KEY=votre_cle
-   ```
-
-2. **Jeton de lecture** (Bearer token) :
-
-   ```bash
    flutter run -d 162742564B005331 --dart-define=TMDB_READ_TOKEN=votre_jeton
    ```
 
-3. **Dans l’application** : *Réglages → Clé API TMDB*, enregistrée dans
+2. **Dans l’application** : *Réglages → Clé API TMDB*, enregistrée dans
    `SharedPreferences`. Elle n’est utilisée que si aucune clé ni jeton n’a été
    fourni à la compilation : **la valeur du build est toujours prioritaire**
    et la clé locale est alors ignorée.
 
-Les clés fournies au build ne doivent jamais être écrites dans un fichier du
-dépôt, un commentaire ou un log. Utiliser `--dart-define` à chaque compilation.
+Les clés fournies au build ne doivent jamais être écrites dans un fichier
+suivi par Git, un commentaire ou un log. `keys.json` est ignoré ; ne jamais le
+forcer avec `git add -f`.
 
 Créer une clé gratuitement sur <https://www.themoviedb.org/settings/api>.
 Les affiches distantes sont chargées depuis `image.tmdb.org`.
@@ -248,6 +264,9 @@ remplacées au build :
 flutter run --dart-define=SUPABASE_URL=https://votre-projet.supabase.co `
   --dart-define=SUPABASE_PUBLISHABLE_KEY=sb_publishable_votre_cle
 ```
+
+Ces deux variables peuvent aussi être placées dans `keys.json` et fournies
+avec `--dart-define-from-file=keys.json`.
 
 La clé Publishable est une clé cliente ; la sécurité des données doit être
 assurée par les politiques RLS PostgreSQL. Ne jamais utiliser une clé
@@ -382,8 +401,8 @@ Effacer les données**.
 Internet, puis relancer l’application.
 
 ### La recherche TMDB indique « clé manquante »
-Renseigner la clé dans *Réglages → Clé API TMDB*, ou relancer avec
-`--dart-define=TMDB_API_KEY=...`. Le formulaire reste utilisable sans TMDB.
+Renseigner la clé dans *Réglages → Clé API TMDB*, ou compiler avec
+`--dart-define-from-file=keys.json`. Le formulaire reste utilisable sans TMDB.
 
 ### Erreur de build après une mise à jour de Flutter
 ```bash
