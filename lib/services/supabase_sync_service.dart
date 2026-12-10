@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' show ClientException;
 import 'package:sqflite/sqflite.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
@@ -177,6 +178,17 @@ class SupabaseSyncService {
     }
   }
 
+  /// Applique une ligne `titles` distante à la base locale.
+  ///
+  /// Visible pour les tests : vérifie que l'affiche locale survit à la
+  /// synchronisation.
+  @visibleForTesting
+  Future<void> applyRemoteTitle(
+    Database db,
+    Map<String, dynamic> row,
+    int localUserId,
+  ) => _applyRemoteTitle(db, row, localUserId);
+
   Future<void> _applyRemoteTitle(
     Database db,
     Map<String, dynamic> row,
@@ -190,15 +202,30 @@ class SupabaseSyncService {
     if (data is! Map) {
       throw const FormatException('Données de titre Supabase invalides.');
     }
-    final title = Titre.fromJson(Map<String, Object?>.from(data)).copyWith(
-      userId: localUserId,
-      imagePath: _usableImagePath(data['image_path'] as String?),
-    );
     final existing = await db.query(
       'titres',
       where: 'remote_id = ?',
       whereArgs: [row['id']],
       limit: 1,
+    );
+    if (existing.isNotEmpty &&
+        !_date(row['client_updated_at'])
+            .isAfter(_date(existing.first['modified_at']))) {
+      // La version locale est au moins aussi récente : ne pas l'écraser.
+      return;
+    }
+    // Un chemin d'affiche local n'est jamais envoyé à Supabase (il ne serait
+    // valide que sur cet appareil). On conserve donc l'affiche déjà
+    // téléchargée localement au lieu de l'effacer à chaque synchronisation.
+    final remoteImage = _usableImagePath(data['image_path'] as String?);
+    final localImage = existing.isEmpty
+        ? null
+        : (existing.first['image_path'] as String?)?.trim();
+    final title = Titre.fromJson(Map<String, Object?>.from(data)).copyWith(
+      userId: localUserId,
+      imagePath: (localImage != null && localImage.isNotEmpty)
+          ? localImage
+          : remoteImage,
     );
     final values = title.toMap()
       ..remove('id')
