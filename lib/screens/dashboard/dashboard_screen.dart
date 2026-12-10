@@ -11,6 +11,7 @@ import '../../providers/dashboard_provider.dart';
 import '../../providers/titres_provider.dart';
 import '../../widgets/app_buttons.dart';
 import '../../widgets/empty_state.dart';
+import '../../widgets/notification_bell.dart';
 import '../../widgets/poster_image.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/stat_card.dart';
@@ -128,6 +129,8 @@ class _DashboardHeading extends StatelessWidget {
             style: GoogleFonts.anton(fontSize: 16, color: palette.onSurface),
           ),
         ),
+        const NotificationBell(),
+        const SizedBox(width: 8),
         SurfaceIconButton(
           icon: Icons.add_rounded,
           tooltip: 'Ajouter un titre',

@@ -167,8 +167,9 @@ class _ProfileEditScreenState extends ConsumerState<ProfileEditScreen> {
             const SectionLabel('À propos du profil'),
             SectionCard(
               child: Text(
-                'Votre pseudonyme et votre bio sont visibles par les autres '
-                'profils de cet appareil. Aucune donnée n’est envoyée en ligne.',
+                'Votre pseudonyme, votre bio et votre photo sont synchronisés '
+                'avec votre compte en ligne. Leur visibilité dépend de votre '
+                'réglage de confidentialité dans les paramètres.',
                 style: GoogleFonts.oswald(
                   fontSize: 13,
                   height: 1.5,

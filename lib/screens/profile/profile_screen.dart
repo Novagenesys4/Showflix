@@ -12,10 +12,12 @@ import '../../data/models/user_profile.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/dashboard_provider.dart';
+import '../../providers/notifications_provider.dart';
 import '../../providers/social_providers.dart';
 import '../../widgets/app_buttons.dart';
 import '../../widgets/app_snackbar.dart';
 import '../../widgets/avatar_view.dart';
+import '../../widgets/notification_bell.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/shared_list_dialogs.dart';
 
@@ -38,382 +40,410 @@ class ProfileScreen extends ConsumerWidget {
       backgroundColor: palette.background,
       body: SafeArea(
         bottom: false,
-        child: ListView(
-          physics: const BouncingScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-          children: [
-            Row(
-              children: [
-                SurfaceIconButton(
-                  icon: Icons.arrow_back_rounded,
-                  tooltip: 'Retour à la liste',
-                  onPressed: () => context.go('/accueil'),
-                ),
-                Expanded(
-                  child: Text(
-                    'Profil',
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.anton(
-                      fontSize: 16,
-                      color: palette.onSurface,
+        child: RefreshIndicator(
+          onRefresh: () => _refreshSocial(ref, user),
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(
+              parent: BouncingScrollPhysics(),
+            ),
+            padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+            children: [
+              Row(
+                children: [
+                  SurfaceIconButton(
+                    icon: Icons.arrow_back_rounded,
+                    tooltip: 'Retour à la liste',
+                    onPressed: () => context.go('/accueil'),
+                  ),
+                  Expanded(
+                    child: Text(
+                      'Profil',
+                      textAlign: TextAlign.center,
+                      style: GoogleFonts.anton(
+                        fontSize: 16,
+                        color: palette.onSurface,
+                      ),
                     ),
                   ),
-                ),
-                SurfaceIconButton(
-                  icon: Icons.settings_outlined,
-                  tooltip: 'Réglages',
-                  onPressed: () => context.go('/reglages'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Center(
-              child: Column(
-                children: [
-                  Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(2),
-                        decoration: BoxDecoration(
-                          color: palette.primary,
-                          borderRadius: BorderRadius.circular(14),
+                  const NotificationBell(),
+                  const SizedBox(width: 8),
+                  SurfaceIconButton(
+                    icon: Icons.settings_outlined,
+                    tooltip: 'Réglages',
+                    onPressed: () => context.go('/reglages'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Center(
+                child: Column(
+                  children: [
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            color: palette.primary,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: AvatarView(
+                            avatar: user.avatar,
+                            fallbackText: user.pseudo,
+                            size: 84,
+                            radius: 12,
+                          ),
                         ),
-                        child: AvatarView(
-                          avatar: user.avatar,
-                          fallbackText: user.pseudo,
-                          size: 84,
-                          radius: 12,
-                        ),
-                      ),
-                      Positioned(
-                        right: -5,
-                        bottom: -5,
-                        child: Material(
-                          color: palette.secondary,
-                          shape: const CircleBorder(),
-                          child: InkWell(
-                            customBorder: const CircleBorder(),
-                            onTap: () =>
-                                context.push('/avatar?source=settings'),
-                            child: const SizedBox(
-                              width: 28,
-                              height: 28,
-                              child: Icon(
-                                Icons.edit_rounded,
-                                size: 14,
-                                color: Colors.white,
+                        Positioned(
+                          right: -5,
+                          bottom: -5,
+                          child: Material(
+                            color: palette.secondary,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () =>
+                                  context.push('/avatar?source=settings'),
+                              child: const SizedBox(
+                                width: 28,
+                                height: 28,
+                                child: Icon(
+                                  Icons.edit_rounded,
+                                  size: 14,
+                                  color: Colors.white,
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    user.pseudo,
-                    textAlign: TextAlign.center,
-                    style: GoogleFonts.anton(
-                      fontSize: 20,
-                      height: 1.05,
-                      color: palette.onSurface,
+                      ],
                     ),
-                  ),
-                  Text(
-                    '@${user.pseudo} · ${user.memberSinceLabel}',
-                    style: GoogleFonts.oswald(
-                      fontSize: 11,
-                      color: palette.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 18),
-                    child: Text(
-                      user.bio.trim().isEmpty
-                          ? 'Ajoutez une bio pour présenter vos goûts cinéma.'
-                          : user.bio,
+                    const SizedBox(height: 8),
+                    Text(
+                      user.pseudo,
                       textAlign: TextAlign.center,
-                      style: GoogleFonts.oswald(
-                        fontSize: 11.5,
-                        height: 1.35,
-                        color: user.bio.trim().isEmpty
-                            ? palette.outline
-                            : palette.onSurfaceVariant,
+                      style: GoogleFonts.anton(
+                        fontSize: 20,
+                        height: 1.05,
+                        color: palette.onSurface,
                       ),
                     ),
+                    Text(
+                      '@${user.pseudo} · ${user.memberSinceLabel}',
+                      style: GoogleFonts.oswald(
+                        fontSize: 11,
+                        color: palette.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      child: Text(
+                        user.bio.trim().isEmpty
+                            ? 'Ajoutez une bio pour présenter vos goûts cinéma.'
+                            : user.bio,
+                        textAlign: TextAlign.center,
+                        style: GoogleFonts.oswald(
+                          fontSize: 11.5,
+                          height: 1.35,
+                          color: user.bio.trim().isEmpty
+                              ? palette.outline
+                              : palette.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: PrimaryActionButton(
+                            label: 'Avatar',
+                            icon: Icons.photo_camera_outlined,
+                            height: 40,
+                            onPressed: () =>
+                                context.push('/avatar?source=settings'),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: SecondaryActionButton(
+                            label: 'Partager',
+                            icon: Icons.ios_share_rounded,
+                            height: 40,
+                            onPressed: () => showShareListsSheet(context, ref),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  _ProfileStat(
+                    value: '${dashboard?.totalCount ?? 0}',
+                    label: 'Titres',
                   ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: PrimaryActionButton(
-                          label: 'Avatar',
-                          icon: Icons.photo_camera_outlined,
-                          height: 40,
-                          onPressed: () =>
-                              context.push('/avatar?source=settings'),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: SecondaryActionButton(
-                          label: 'Partager',
-                          icon: Icons.ios_share_rounded,
-                          height: 40,
-                          onPressed: () => showShareListsSheet(context, ref),
-                        ),
-                      ),
-                    ],
+                  const SizedBox(width: 8),
+                  _ProfileStat(
+                    value: dashboard?.averageNote == null
+                        ? '—'
+                        : formatNote(dashboard!.averageNote),
+                    label: 'Moyenne',
+                    accent: palette.star,
+                    suffix: Icons.star_rounded,
+                  ),
+                  const SizedBox(width: 8),
+                  _ProfileStat(
+                    value: '${friendsAsync.value?.length ?? 0}',
+                    label: 'Amis',
                   ),
                 ],
               ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                _ProfileStat(
-                  value: '${dashboard?.totalCount ?? 0}',
-                  label: 'Titres',
-                ),
-                const SizedBox(width: 8),
-                _ProfileStat(
-                  value: dashboard?.averageNote == null
-                      ? '—'
-                      : formatNote(dashboard!.averageNote),
-                  label: 'Moyenne',
-                  accent: palette.star,
-                  suffix: Icons.star_rounded,
-                ),
-                const SizedBox(width: 8),
-                _ProfileStat(
-                  value: '${friendsAsync.value?.length ?? 0}',
-                  label: 'Amis',
-                ),
-              ],
-            ),
-            SectionHeader(
-              title: 'Genres préférés',
-              padding: const EdgeInsets.only(top: 14, bottom: 8),
-            ),
-            if (dashboard == null || dashboard.genres.isEmpty)
-              Text(
-                'Vos genres préférés apparaîtront après vos premiers titres.',
-                style: GoogleFonts.oswald(
-                  fontSize: 11.5,
-                  color: palette.onSurfaceVariant,
-                ),
-              )
-            else
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final width = (constraints.maxWidth - 8) / 2;
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    children: [
-                      for (final genre in dashboard.genres.take(4))
-                        SizedBox(
-                          width: width,
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.check_box_rounded,
-                                size: 15,
-                                color: palette.primary,
-                              ),
-                              const SizedBox(width: 5),
-                              Expanded(
-                                child: Text(
-                                  genre.genre,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: GoogleFonts.oswald(
-                                    fontSize: 11.5,
-                                    color: palette.onSurface,
+              SectionHeader(
+                title: 'Genres préférés',
+                padding: const EdgeInsets.only(top: 14, bottom: 8),
+              ),
+              if (dashboard == null || dashboard.genres.isEmpty)
+                Text(
+                  'Vos genres préférés apparaîtront après vos premiers titres.',
+                  style: GoogleFonts.oswald(
+                    fontSize: 11.5,
+                    color: palette.onSurfaceVariant,
+                  ),
+                )
+              else
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final width = (constraints.maxWidth - 8) / 2;
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        for (final genre in dashboard.genres.take(4))
+                          SizedBox(
+                            width: width,
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.check_box_rounded,
+                                  size: 15,
+                                  color: palette.primary,
+                                ),
+                                const SizedBox(width: 5),
+                                Expanded(
+                                  child: Text(
+                                    genre.genre,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: GoogleFonts.oswald(
+                                      fontSize: 11.5,
+                                      color: palette.onSurface,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              SectionHeader(
+                title: 'Amis',
+                trailing: 'Ajouter',
+                padding: const EdgeInsets.only(top: 12, bottom: 8),
+                onTrailingTap: () => showAddFriendSheet(context, ref),
+              ),
+              friendsAsync.when(
+                loading: () => const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+                error: (_, __) => Text(
+                  'Impossible de charger vos amis.',
+                  style: GoogleFonts.oswald(color: palette.error),
+                ),
+                data: (friends) {
+                  if (friends.isEmpty) {
+                    return _InlineEmpty(
+                      icon: Icons.people_outline_rounded,
+                      text:
+                          'Aucun ami pour l’instant. Envoyez une demande pour '
+                          'partager vos listes après acceptation.',
+                      actionLabel: 'Ajouter un ami',
+                      onAction: () => showAddFriendSheet(context, ref),
+                    );
+                  }
+                  return Column(
+                    children: [
+                      for (final friend in friends)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: _FriendBubble(friend: friend),
+                        ),
+                    ],
+                  );
+                },
+              ),
+              friendRequestsAsync.when(
+                loading: () => const SizedBox.shrink(),
+                error: (_, __) => Text(
+                  'Impossible de charger les demandes d’amitié.',
+                  style: GoogleFonts.oswald(color: palette.error),
+                ),
+                data: (requests) {
+                  if (requests.isEmpty) return const SizedBox.shrink();
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SectionHeader(
+                        title: 'Demandes reçues',
+                        trailing: '${requests.length}',
+                        padding: const EdgeInsets.only(top: 12, bottom: 8),
+                      ),
+                      for (final requester in requests)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Container(
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: palette.surfaceLow,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Row(
+                              children: [
+                                AvatarView(
+                                  avatar: requester.avatar,
+                                  fallbackText: requester.pseudo,
+                                  size: 40,
+                                  radius: 20,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    requester.pseudo,
+                                    style: GoogleFonts.oswald(
+                                      fontSize: 13,
+                                      color: palette.onSurface,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: 'Refuser',
+                                  onPressed: () async {
+                                    await ref
+                                        .read(friendRepositoryProvider)
+                                        .declineFriendRequest(
+                                          user.id!,
+                                          requester.id!,
+                                        );
+                                    ref.invalidate(friendRequestsProvider);
+                                    ref.invalidate(friendSuggestionsProvider);
+                                    ref.invalidate(notificationsProvider);
+                                  },
+                                  icon: const Icon(Icons.close_rounded),
+                                ),
+                                IconButton(
+                                  tooltip: 'Accepter',
+                                  onPressed: () async {
+                                    await ref
+                                        .read(friendRepositoryProvider)
+                                        .acceptFriendRequest(
+                                          user.id!,
+                                          requester.id!,
+                                        );
+                                    ref.invalidate(friendRequestsProvider);
+                                    ref.invalidate(friendsProvider);
+                                    ref.invalidate(friendsCountProvider);
+                                    ref.invalidate(friendSuggestionsProvider);
+                                    ref.invalidate(notificationsProvider);
+                                  },
+                                  icon: const Icon(Icons.check_rounded),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                     ],
                   );
                 },
               ),
-            SectionHeader(
-              title: 'Amis',
-              trailing: 'Ajouter',
-              padding: const EdgeInsets.only(top: 12, bottom: 8),
-              onTrailingTap: () => showAddFriendSheet(context, ref),
-            ),
-            friendsAsync.when(
-              loading: () => const Padding(
-                padding: EdgeInsets.symmetric(vertical: 16),
-                child: Center(child: CircularProgressIndicator()),
+              SectionHeader(
+                title: 'Listes partagées',
+                trailing: 'Créer',
+                padding: const EdgeInsets.only(top: 12, bottom: 8),
+                onTrailingTap: () => _createList(context, ref),
               ),
-              error: (_, __) => Text(
-                'Impossible de charger vos amis.',
-                style: GoogleFonts.oswald(color: palette.error),
-              ),
-              data: (friends) {
-                if (friends.isEmpty) {
-                  return _InlineEmpty(
-                    icon: Icons.people_outline_rounded,
-                    text:
-                        'Aucun ami pour l’instant. Envoyez une demande pour '
-                        'partager vos listes après acceptation.',
-                    actionLabel: 'Ajouter un ami',
-                    onAction: () => showAddFriendSheet(context, ref),
-                  );
-                }
-                return Column(
-                  children: [
-                    for (final friend in friends)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: _FriendBubble(friend: friend),
-                      ),
-                  ],
-                );
-              },
-            ),
-            friendRequestsAsync.when(
-              loading: () => const SizedBox.shrink(),
-              error: (_, __) => Text(
-                'Impossible de charger les demandes d’amitié.',
-                style: GoogleFonts.oswald(color: palette.error),
-              ),
-              data: (requests) {
-                if (requests.isEmpty) return const SizedBox.shrink();
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SectionHeader(
-                      title: 'Demandes reçues',
-                      trailing: '${requests.length}',
-                      padding: const EdgeInsets.only(top: 12, bottom: 8),
-                    ),
-                    for (final requester in requests)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: palette.surfaceLow,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
-                            children: [
-                              AvatarView(
-                                avatar: requester.avatar,
-                                fallbackText: requester.pseudo,
-                                size: 40,
-                                radius: 20,
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  requester.pseudo,
-                                  style: GoogleFonts.oswald(
-                                    fontSize: 13,
-                                    color: palette.onSurface,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: 'Refuser',
-                                onPressed: () async {
-                                  await ref
-                                      .read(friendRepositoryProvider)
-                                      .declineFriendRequest(
-                                        user.id!,
-                                        requester.id!,
-                                      );
-                                  ref.invalidate(friendRequestsProvider);
-                                  ref.invalidate(friendSuggestionsProvider);
-                                },
-                                icon: const Icon(Icons.close_rounded),
-                              ),
-                              IconButton(
-                                tooltip: 'Accepter',
-                                onPressed: () async {
-                                  await ref
-                                      .read(friendRepositoryProvider)
-                                      .acceptFriendRequest(
-                                        user.id!,
-                                        requester.id!,
-                                      );
-                                  ref.invalidate(friendRequestsProvider);
-                                  ref.invalidate(friendsProvider);
-                                  ref.invalidate(friendsCountProvider);
-                                  ref.invalidate(friendSuggestionsProvider);
-                                },
-                                icon: const Icon(Icons.check_rounded),
-                              ),
-                            ],
+              listsAsync.when(
+                loading: () => const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+                error: (_, __) => Text(
+                  'Impossible de charger vos listes.',
+                  style: GoogleFonts.oswald(color: palette.error),
+                ),
+                data: (lists) {
+                  if (lists.isEmpty) {
+                    return _InlineEmpty(
+                      icon: Icons.folder_shared_outlined,
+                      text:
+                          'Créez des sélections de titres à partager avec vos amis. '
+                          'Ils pourront les consulter et les importer.',
+                      actionLabel: 'Créer une liste',
+                      onAction: () => _createList(context, ref),
+                    );
+                  }
+                  return Column(
+                    children: [
+                      for (final list in lists.take(3))
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: _SharedListTile(list: list),
+                        ),
+                      if (lists.length > 3)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton(
+                            onPressed: () => context.push('/listes'),
+                            child: Text(
+                              'Voir mes ${lists.length} listes',
+                              style: GoogleFonts.oswald(fontSize: 12.5),
+                            ),
                           ),
                         ),
-                      ),
-                  ],
-                );
-              },
-            ),
-            SectionHeader(
-              title: 'Listes partagées',
-              trailing: 'Créer',
-              padding: const EdgeInsets.only(top: 12, bottom: 8),
-              onTrailingTap: () => _createList(context, ref),
-            ),
-            listsAsync.when(
-              loading: () => const Padding(
-                padding: EdgeInsets.symmetric(vertical: 16),
-                child: Center(child: CircularProgressIndicator()),
-              ),
-              error: (_, __) => Text(
-                'Impossible de charger vos listes.',
-                style: GoogleFonts.oswald(color: palette.error),
-              ),
-              data: (lists) {
-                if (lists.isEmpty) {
-                  return _InlineEmpty(
-                    icon: Icons.folder_shared_outlined,
-                    text:
-                        'Créez des sélections de titres à partager avec vos amis. '
-                        'Ils pourront les consulter et les importer.',
-                    actionLabel: 'Créer une liste',
-                    onAction: () => _createList(context, ref),
+                    ],
                   );
-                }
-                return Column(
-                  children: [
-                    for (final list in lists.take(3))
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: _SharedListTile(list: list),
-                      ),
-                    if (lists.length > 3)
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextButton(
-                          onPressed: () => context.push('/listes'),
-                          child: Text(
-                            'Voir mes ${lists.length} listes',
-                            style: GoogleFonts.oswald(fontSize: 12.5),
-                          ),
-                        ),
-                      ),
-                  ],
-                );
-              },
-            ),
-            const SizedBox(height: 20),
-            _PrivacyNote(isPublic: user.isPublic),
-          ],
+                },
+              ),
+              const SizedBox(height: 20),
+              _PrivacyNote(isPublic: user.isPublic),
+            ],
+          ),
         ),
       ),
     );
+  }
+
+  Future<void> _refreshSocial(WidgetRef ref, UserProfile user) async {
+    final userId = user.id;
+    if (userId == null) return;
+    try {
+      await ref.read(friendRepositoryProvider).syncRemote(userId);
+      await ref
+          .read(notificationRepositoryProvider)
+          .syncFriendNotifications(userId);
+    } catch (_) {
+      // Hors ligne : les données déjà en cache restent affichées.
+    }
+    ref
+      ..invalidate(friendsProvider)
+      ..invalidate(friendRequestsProvider)
+      ..invalidate(friendSuggestionsProvider)
+      ..invalidate(friendsCountProvider)
+      ..invalidate(notificationsProvider);
   }
 
   Future<void> _createList(BuildContext context, WidgetRef ref) async {

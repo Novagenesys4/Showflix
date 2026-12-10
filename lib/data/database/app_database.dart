@@ -10,7 +10,7 @@ class AppDatabase {
 
   static final AppDatabase instance = AppDatabase._();
   static const databaseName = 'showflix_v2.db';
-  static const schemaVersion = 6;
+  static const schemaVersion = 8;
 
   Database? _database;
 
@@ -48,6 +48,7 @@ class AppDatabase {
               notifications_enabled INTEGER NOT NULL DEFAULT 1,
               autoplay_trailers INTEGER NOT NULL DEFAULT 0,
               dark_mode INTEGER NOT NULL DEFAULT 1,
+              settings_dirty INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL
             )
           ''');
@@ -121,11 +122,34 @@ class AppDatabase {
               status TEXT NOT NULL DEFAULT 'accepted'
                 CHECK (status IN ('pending', 'accepted', 'removed')),
               created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL DEFAULT '',
+              requested_by_me INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (user_id, friend_id),
               FOREIGN KEY (user_id) REFERENCES profiles (id) ON DELETE CASCADE,
               FOREIGN KEY (friend_id) REFERENCES profiles (id) ON DELETE CASCADE
             )
           ''');
+          await db.execute('''
+            CREATE TABLE notifications (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              user_id INTEGER NOT NULL,
+              type TEXT NOT NULL,
+              title TEXT NOT NULL,
+              body TEXT NOT NULL DEFAULT '',
+              profile_id INTEGER,
+              friendship_remote_id TEXT,
+              dedupe_key TEXT NOT NULL,
+              is_read INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              UNIQUE (user_id, dedupe_key),
+              FOREIGN KEY (user_id) REFERENCES profiles (id) ON DELETE CASCADE,
+              FOREIGN KEY (profile_id) REFERENCES profiles (id) ON DELETE SET NULL
+            )
+          ''');
+          await db.execute(
+            'CREATE INDEX idx_notifications_user '
+            'ON notifications (user_id, is_read, created_at)',
+          );
           await db.execute('''
             CREATE TABLE sync_tombstones (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,6 +223,47 @@ class AppDatabase {
                 UNIQUE (entity, remote_id)
               )
             ''');
+          }
+          if (oldVersion < 7) {
+            await db.execute(
+              "ALTER TABLE friendships ADD COLUMN updated_at TEXT NOT NULL "
+              "DEFAULT ''",
+            );
+            await db.execute(
+              'ALTER TABLE friendships ADD COLUMN requested_by_me INTEGER '
+              'NOT NULL DEFAULT 0',
+            );
+            await db.execute(
+              "UPDATE friendships SET updated_at = created_at "
+              "WHERE updated_at = ''",
+            );
+            await db.execute('''
+              CREATE TABLE notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                profile_id INTEGER,
+                friendship_remote_id TEXT,
+                dedupe_key TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE (user_id, dedupe_key),
+                FOREIGN KEY (user_id) REFERENCES profiles (id) ON DELETE CASCADE,
+                FOREIGN KEY (profile_id) REFERENCES profiles (id) ON DELETE SET NULL
+              )
+            ''');
+            await db.execute(
+              'CREATE INDEX idx_notifications_user '
+              'ON notifications (user_id, is_read, created_at)',
+            );
+          }
+          if (oldVersion < 8) {
+            await db.execute(
+              'ALTER TABLE profiles ADD COLUMN settings_dirty INTEGER '
+              'NOT NULL DEFAULT 0',
+            );
           }
         },
       ),

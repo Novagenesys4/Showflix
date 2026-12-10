@@ -10,6 +10,7 @@ import '../screens/auth/register_screen.dart';
 import '../screens/dashboard/dashboard_screen.dart';
 import '../screens/lists/shared_list_detail_screen.dart';
 import '../screens/lists/shared_lists_screen.dart';
+import '../screens/notifications/notifications_screen.dart';
 import '../screens/profile/account_stats_screen.dart';
 import '../screens/profile/friend_profile_screen.dart';
 import '../screens/profile/profile_edit_screen.dart';
@@ -99,6 +100,10 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (context, state) => const ProfileScreen(),
           ),
         ],
+      ),
+      GoRoute(
+        path: '/notifications',
+        builder: (context, state) => const NotificationsScreen(),
       ),
       GoRoute(
         path: '/titre/ajouter',

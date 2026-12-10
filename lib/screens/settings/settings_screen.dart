@@ -13,6 +13,7 @@ import '../../widgets/app_buttons.dart';
 import '../../widgets/app_snackbar.dart';
 import '../../widgets/avatar_view.dart';
 import '../../widgets/confirm_dialog.dart';
+import '../../widgets/notification_bell.dart';
 import '../../widgets/section_header.dart';
 
 class SettingsScreen extends ConsumerWidget {
@@ -50,7 +51,7 @@ class SettingsScreen extends ConsumerWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 40),
+                const NotificationBell(),
               ],
             ),
             const SizedBox(height: 8),
@@ -157,9 +158,9 @@ class SettingsScreen extends ConsumerWidget {
                   icon: Icons.auto_awesome_outlined,
                   title: 'Clé API TMDB',
                   subtitle: tmdb.hasCredentials
-                      ? (tmdb.isUsingManualKey
-                            ? 'Clé personnelle enregistrée sur cet appareil.'
-                            : 'Clé fournie au lancement de l’application.')
+                      ? (tmdb.isUsingCompiledKey
+                            ? 'Clé fournie à la compilation (prioritaire).'
+                            : 'Clé personnelle enregistrée sur cet appareil.')
                       : 'Ajoutez une clé pour pré-remplir vos fiches automatiquement.',
                   trailing: Container(
                     padding: const EdgeInsets.symmetric(
@@ -473,33 +474,38 @@ class _TmdbKeyDialogState extends ConsumerState<_TmdbKeyDialog> {
               ),
             ),
             const SizedBox(height: 10),
-            Text(
-              'Créez une clé API gratuite sur themoviedb.org, puis collez-la '
-              'ci-dessous. Elle est stockée uniquement sur votre téléphone.',
-              style: GoogleFonts.oswald(
-                fontSize: 11.5,
-                height: 1.45,
-                color: palette.outline,
-              ),
-            ),
             if (hasBuildKey) ...[
-              const SizedBox(height: 8),
               Text(
-                'Une clé de lancement est déjà configurée. Laisser vide pour '
-                'l’utiliser.',
-                style: GoogleFonts.oswald(fontSize: 11, color: palette.success),
+                'Cette version utilise une clé fournie à la compilation. '
+                'Elle est prioritaire : la clé enregistrée sur l’appareil est '
+                'ignorée.',
+                style: GoogleFonts.oswald(
+                  fontSize: 11.5,
+                  height: 1.45,
+                  color: palette.success,
+                ),
+              ),
+            ] else ...[
+              Text(
+                'Créez une clé API gratuite sur themoviedb.org, puis collez-la '
+                'ci-dessous. Elle est stockée uniquement sur votre téléphone.',
+                style: GoogleFonts.oswald(
+                  fontSize: 11.5,
+                  height: 1.45,
+                  color: palette.outline,
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _controller,
+                autofocus: true,
+                style: GoogleFonts.oswald(fontSize: 14),
+                decoration: const InputDecoration(
+                  hintText: 'Clé API v3',
+                  prefixIcon: Icon(Icons.vpn_key_outlined, size: 19),
+                ),
               ),
             ],
-            const SizedBox(height: 16),
-            TextField(
-              controller: _controller,
-              autofocus: true,
-              style: GoogleFonts.oswald(fontSize: 14),
-              decoration: const InputDecoration(
-                hintText: 'Clé API v3',
-                prefixIcon: Icon(Icons.vpn_key_outlined, size: 19),
-              ),
-            ),
           ],
         ),
       ),
@@ -509,19 +515,20 @@ class _TmdbKeyDialogState extends ConsumerState<_TmdbKeyDialog> {
           onPressed: _saving ? null : () => Navigator.of(context).pop(),
           child: const Text('Fermer'),
         ),
-        FilledButton(
-          onPressed: _saving ? null : _save,
-          child: _saving
-              ? const SizedBox(
-                  width: 17,
-                  height: 17,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: Colors.white,
-                  ),
-                )
-              : const Text('Enregistrer'),
-        ),
+        if (!hasBuildKey)
+          FilledButton(
+            onPressed: _saving ? null : _save,
+            child: _saving
+                ? const SizedBox(
+                    width: 17,
+                    height: 17,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Text('Enregistrer'),
+          ),
       ],
     );
   }

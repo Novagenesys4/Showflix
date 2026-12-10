@@ -5,11 +5,24 @@ import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
 import '../database/app_database.dart';
 import '../models/user_profile.dart';
 
+/// Erreur métier expliquant pourquoi une action sociale n'a pas pu aboutir.
+class FriendException implements Exception {
+  const FriendException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class FriendRepository {
   FriendRepository(this._database, [this._supabase]);
 
   final AppDatabase _database;
   final supabase.SupabaseClient? _supabase;
+
+  /// Empêche deux synchronisations simultanées pour le même utilisateur.
+  final Map<int, Future<void>> _syncInProgress = {};
 
   Future<List<UserProfile>> getFriends(int userId) async {
     await _syncRemote(userId);
@@ -129,7 +142,32 @@ class FriendRepository {
 
   Future<void> addFriend(int userId, int friendId) async {
     if (userId == friendId) return;
+    final client = _supabase;
+    final me = await getProfile(userId);
+    final remoteId = me?.supabaseUserId;
+    // La gestion d'amis est globale : sans compte en ligne, une demande
+    // resterait purement locale et n'atteindrait jamais l'autre utilisateur.
+    if (client == null || remoteId == null) {
+      throw const FriendException(
+        'Connectez-vous à votre compte en ligne pour envoyer une demande '
+        'd’ami.',
+      );
+    }
+    if (client.auth.currentUser?.id != remoteId) {
+      throw const FriendException(
+        'Connectez-vous à votre compte en ligne pour envoyer une demande '
+        'd’ami.',
+      );
+    }
+    final friend = await getProfile(friendId);
+    if (friend?.supabaseUserId == null) {
+      throw const FriendException(
+        'Ce profil n’est pas lié à un compte en ligne : impossible de lui '
+        'envoyer une demande.',
+      );
+    }
     final db = await _database.database;
+    final now = DateTime.now().toIso8601String();
     final existing = await db.query(
       'friendships',
       where: 'user_id = ? AND friend_id = ?',
@@ -144,25 +182,30 @@ class FriendRepository {
         {
           'status': 'pending',
           'remote_id': null,
-          'created_at': DateTime.now().toIso8601String(),
+          'created_at': now,
+          'updated_at': now,
+          'requested_by_me': 1,
         },
         where: 'user_id = ? AND friend_id = ?',
         whereArgs: [userId, friendId],
       );
-      await _syncRemote(userId);
+      await _syncNow(userId);
       return;
     }
     await db.insert('friendships', {
       'user_id': userId,
       'friend_id': friendId,
       'status': 'pending',
-      'created_at': DateTime.now().toIso8601String(),
+      'created_at': now,
+      'updated_at': now,
+      'requested_by_me': 1,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
-    await _syncRemote(userId);
+    await _syncNow(userId);
   }
 
   Future<void> acceptFriendRequest(int userId, int requesterId) async {
     final db = await _database.database;
+    final now = DateTime.now().toIso8601String();
     await db.transaction((txn) async {
       final request = await txn.query(
         'friendships',
@@ -174,7 +217,7 @@ class FriendRepository {
       final row = request.first;
       await txn.update(
         'friendships',
-        {'status': 'accepted'},
+        {'status': 'accepted', 'updated_at': now},
         where: 'user_id = ? AND friend_id = ?',
         whereArgs: [requesterId, userId],
       );
@@ -184,6 +227,8 @@ class FriendRepository {
         'remote_id': row['remote_id'],
         'status': 'accepted',
         'created_at': row['created_at'],
+        'updated_at': now,
+        'requested_by_me': row['requested_by_me'] ?? 0,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
     await _syncRemote(userId);
@@ -193,7 +238,7 @@ class FriendRepository {
     final db = await _database.database;
     await db.update(
       'friendships',
-      {'status': 'removed'},
+      {'status': 'removed', 'updated_at': DateTime.now().toIso8601String()},
       where: 'user_id = ? AND friend_id = ? AND status = ?',
       whereArgs: [requesterId, userId, 'pending'],
     );
@@ -204,7 +249,7 @@ class FriendRepository {
     final db = await _database.database;
     await db.update(
       'friendships',
-      {'status': 'removed'},
+      {'status': 'removed', 'updated_at': DateTime.now().toIso8601String()},
       where:
           '(user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)',
       whereArgs: [userId, friendId, friendId, userId],
@@ -243,176 +288,352 @@ class FriendRepository {
     return Sqflite.firstIntValue(result) ?? 0;
   }
 
-  Future<void> _syncRemote(int userId) async {
+  /// Synchronise les amitiés avec Supabase.
+  ///
+  /// La méthode est publique afin que le système de notifications puisse
+  /// rafraîchir les demandes sans passer par la liste d'amis.
+  Future<void> syncRemote(int userId) async {
+    final existing = _syncInProgress[userId];
+    if (existing != null) return existing;
+    final sync = _performSync(userId);
+    _syncInProgress[userId] = sync;
+    try {
+      await sync;
+    } finally {
+      _syncInProgress.remove(userId);
+    }
+  }
+
+  Future<void> _syncRemote(int userId) => syncRemote(userId);
+
+  /// Force une synchronisation après une modification locale.
+  ///
+  /// Si une synchronisation est déjà en cours, elle a pu démarrer avant
+  /// l'écriture locale : on attend sa fin avant de relancer, sinon la nouvelle
+  /// demande d'ami ne serait jamais envoyée à Supabase.
+  Future<void> _syncNow(int userId) async {
+    final existing = _syncInProgress[userId];
+    if (existing != null) {
+      try {
+        await existing;
+      } catch (_) {
+        // La synchronisation suivante retentera l'envoi.
+      }
+    }
+    await syncRemote(userId);
+  }
+
+  Future<void> _performSync(int userId) async {
     final client = _supabase;
     if (client == null) return;
-    final db = await _database.database;
     final current = await getProfile(userId);
     final remoteId = current?.supabaseUserId;
     if (remoteId == null) return;
 
-    try {
-      final legacyAccepted = await db.query(
-        'friendships',
-        where: 'user_id = ? AND status = ? AND remote_id IS NULL',
-        whereArgs: [userId, 'accepted'],
-      );
-      for (final relation in legacyAccepted) {
-        final friendId = relation['friend_id'] as int;
-        final friend = await getProfile(friendId);
-        if (friend?.supabaseUserId == null) continue;
-        await db.update(
-          'friendships',
-          {'status': 'pending'},
-          where:
-              '(user_id = ? AND friend_id = ?) OR '
-              '(user_id = ? AND friend_id = ?)',
-          whereArgs: [userId, friendId, friendId, userId],
-        );
-      }
+    // Ne jamais interroger Supabase avec la session d'un autre profil local :
+    // cela masquerait les demandes reçues, voire les marquerait comme retirées.
+    if (client.auth.currentUser?.id != remoteId) return;
 
-      final pending = await db.query(
+    try {
+      await _pushLocalChanges(client, userId, remoteId);
+      final relations = await _fetchRemoteRelations(client, remoteId);
+      await _applyRemoteRelations(userId, remoteId, relations);
+    } on supabase.AuthRetryableFetchException {
+      return;
+    } on ClientException {
+      return;
+    } on supabase.PostgrestException {
+      return;
+    }
+  }
+
+  Future<void> _pushLocalChanges(
+    supabase.SupabaseClient client,
+    int userId,
+    String remoteId,
+  ) async {
+    final db = await _database.database;
+    final now = DateTime.now().toIso8601String();
+
+    // Anciennes amitiés locales sans contrepartie distante : elles doivent
+    // redevenir des demandes en attente pour être envoyées à Supabase.
+    final legacyAccepted = await db.query(
+      'friendships',
+      where: 'user_id = ? AND status = ? AND remote_id IS NULL',
+      whereArgs: [userId, 'accepted'],
+    );
+    for (final relation in legacyAccepted) {
+      final friendId = relation['friend_id'] as int;
+      final friend = await getProfile(friendId);
+      if (friend?.supabaseUserId == null) continue;
+      await db.update(
         'friendships',
-        where: 'user_id = ? AND status = ?',
-        whereArgs: [userId, 'pending'],
+        {'status': 'pending', 'updated_at': now, 'requested_by_me': 1},
+        where:
+            '(user_id = ? AND friend_id = ?) OR '
+            '(user_id = ? AND friend_id = ?)',
+        whereArgs: [userId, friendId, friendId, userId],
       );
-      for (final relation in pending) {
-        final friend = await getProfile(relation['friend_id'] as int);
-        final friendRemoteId = friend?.supabaseUserId;
-        if (friendRemoteId == null) continue;
-        var relationId = relation['remote_id'] as String?;
-        if (relationId == null) {
-          final existing = await client
+    }
+
+    // Demandes envoyées depuis cet appareil et pas encore présentes en ligne.
+    final pending = await db.query(
+      'friendships',
+      where: 'user_id = ? AND status = ?',
+      whereArgs: [userId, 'pending'],
+    );
+    for (final relation in pending) {
+      if (relation['remote_id'] != null) continue;
+      final friendId = relation['friend_id'] as int;
+      final friend = await getProfile(friendId);
+      final friendRemoteId = friend?.supabaseUserId;
+      if (friendRemoteId == null) continue;
+
+      String? relationId;
+      final existing = await client
+          .from('friendships')
+          .select('id')
+          .eq('requester_id', remoteId)
+          .eq('recipient_id', friendRemoteId)
+          .maybeSingle();
+      if (existing != null) {
+        relationId = existing['id'] as String;
+      } else {
+        try {
+          final created = await client
+              .from('friendships')
+              .insert({
+                'requester_id': remoteId,
+                'recipient_id': friendRemoteId,
+                'status': 'pending',
+              })
+              .select('id')
+              .single();
+          relationId = created['id'] as String;
+        } on supabase.PostgrestException catch (error) {
+          if (error.code != '23505') rethrow;
+          final duplicate = await client
               .from('friendships')
               .select('id')
               .eq('requester_id', remoteId)
               .eq('recipient_id', friendRemoteId)
               .maybeSingle();
-          if (existing != null) {
-            relationId = existing['id'] as String;
-          } else {
-            final created = await client
-                .from('friendships')
-                .insert({
-                  'requester_id': remoteId,
-                  'recipient_id': friendRemoteId,
-                  'status': 'pending',
-                })
-                .select('id')
-                .single();
-            relationId = created['id'] as String;
-          }
-          await db.update(
-            'friendships',
-            {'remote_id': relationId},
-            where: 'user_id = ? AND friend_id = ?',
-            whereArgs: [userId, relation['friend_id']],
-          );
+          relationId = duplicate?['id'] as String?;
         }
       }
-
-      final acceptedRequests = await db.query(
+      if (relationId == null) continue;
+      await db.update(
         'friendships',
-        where:
-            'user_id != ? AND friend_id = ? '
-            'AND status = ? AND remote_id IS NOT NULL',
-        whereArgs: [userId, userId, 'accepted'],
+        {'remote_id': relationId, 'updated_at': now},
+        where: 'user_id = ? AND friend_id = ?',
+        whereArgs: [userId, friendId],
       );
-      for (final relation in acceptedRequests) {
-        await client
-            .from('friendships')
-            .update({'status': 'accepted'})
-            .eq('id', relation['remote_id'] as String)
-            .eq('recipient_id', remoteId)
-            .eq('status', 'pending');
-      }
+    }
 
-      final removed = await db.query(
-        'friendships',
-        where:
-            'status = ? AND remote_id IS NOT NULL '
-            'AND (user_id = ? OR friend_id = ?)',
-        whereArgs: ['removed', userId, userId],
-      );
-      final removedIds = removed
-          .map((row) => row['remote_id'] as String)
-          .toSet();
-      for (final id in removedIds) {
-        await client.from('friendships').delete().eq('id', id);
-      }
-
-      final outgoing = await client
+    // Demandes reçues et acceptées sur cet appareil : on propage l'acceptation.
+    final acceptedRequests = await db.query(
+      'friendships',
+      where:
+          'user_id != ? AND friend_id = ? '
+          'AND status = ? AND remote_id IS NOT NULL',
+      whereArgs: [userId, userId, 'accepted'],
+    );
+    for (final relation in acceptedRequests) {
+      await client
           .from('friendships')
-          .select()
-          .eq('requester_id', remoteId);
-      final incoming = await client
-          .from('friendships')
-          .select()
-          .eq('recipient_id', remoteId);
-      final remoteRows = <String, Map<String, dynamic>>{
-        for (final row in outgoing) row['id'] as String: row,
-        for (final row in incoming) row['id'] as String: row,
-      };
-      final localCloudRows = await db.query(
-        'friendships',
-        where:
-            'remote_id IS NOT NULL AND (user_id = ? OR friend_id = ?) '
-            'AND status IN (?, ?)',
-        whereArgs: [userId, userId, 'pending', 'accepted'],
-      );
-      final remoteIds = remoteRows.keys.toSet();
-      for (final relation in localCloudRows) {
-        final relationId = relation['remote_id'] as String;
-        if (!remoteIds.contains(relationId)) {
-          await db.update(
-            'friendships',
-            {'status': 'removed'},
-            where: 'remote_id = ?',
-            whereArgs: [relationId],
-          );
-        }
-      }
+          .update({'status': 'accepted'})
+          .eq('id', relation['remote_id'] as String)
+          .eq('recipient_id', remoteId)
+          .eq('status', 'pending');
+    }
 
-      for (final row in remoteRows.values) {
-        final requester = row['requester_id'] as String;
-        final recipient = row['recipient_id'] as String;
-        final otherRemoteId = requester == remoteId ? recipient : requester;
-        final friend = await _findOrCreateRemoteProfile(otherRemoteId);
-        if (friend?.id == null) continue;
-        final fromId = requester == remoteId ? userId : friend!.id!;
-        final toId = requester == remoteId ? friend!.id! : userId;
-        if (row['status'] == 'accepted') {
-          await _insertLocalRelation(
-            db,
-            fromId,
-            toId,
-            row['id'] as String,
-            'accepted',
-            row['created_at'] as String,
-          );
-          await _insertLocalRelation(
-            db,
-            toId,
-            fromId,
-            row['id'] as String,
-            'accepted',
-            row['created_at'] as String,
-          );
-        } else {
-          await _insertLocalRelation(
-            db,
-            fromId,
-            toId,
-            row['id'] as String,
-            'pending',
-            row['created_at'] as String,
-          );
-        }
+    // Relations retirées ou demandes refusées : suppression distante.
+    final removed = await db.query(
+      'friendships',
+      where:
+          'status = ? AND remote_id IS NOT NULL '
+          'AND (user_id = ? OR friend_id = ?)',
+      whereArgs: ['removed', userId, userId],
+    );
+    final removedIds = removed.map((row) => row['remote_id'] as String).toSet();
+    for (final id in removedIds) {
+      await client.from('friendships').delete().eq('id', id);
+    }
+    if (removedIds.isNotEmpty) {
+      await db.update(
+        'friendships',
+        {'remote_id': null},
+        where:
+            'remote_id IN (${List.filled(removedIds.length, '?').join(', ')})',
+        whereArgs: removedIds.toList(),
+      );
+    }
+  }
+
+  Future<List<_RemoteRelation>> _fetchRemoteRelations(
+    supabase.SupabaseClient client,
+    String remoteId,
+  ) async {
+    try {
+      final result = await client.rpc('list_my_friendships');
+      final relations = <_RemoteRelation>[];
+      for (final value in result as List) {
+        final row = Map<String, dynamic>.from(value as Map);
+        final otherId = row['other_id'] as String?;
+        if (otherId == null) continue;
+        relations.add(
+          _RemoteRelation(
+            id: row['id'] as String,
+            requesterId: row['requester_id'] as String,
+            recipientId: row['recipient_id'] as String,
+            status: row['status'] as String? ?? 'pending',
+            createdAt:
+                row['created_at'] as String? ??
+                DateTime.now().toUtc().toIso8601String(),
+            updatedAt:
+                row['updated_at'] as String? ??
+                row['created_at'] as String? ??
+                '',
+            otherProfile: {
+              'id': otherId,
+              'pseudo': row['other_pseudo'],
+              'avatar': row['other_avatar'],
+              'bio': row['other_bio'],
+              'is_public': row['other_is_public'],
+              'created_at': row['other_created_at'],
+            },
+          ),
+        );
       }
-    } on supabase.AuthRetryableFetchException {
-      return;
-    } on ClientException {
-      return;
+      return relations;
+    } on supabase.PostgrestException {
+      // Compatibilité avec une base distante qui n'a pas encore reçu la
+      // migration ajoutant la fonction `list_my_friendships`.
+      return _fetchRemoteRelationsLegacy(client, remoteId);
+    }
+  }
+
+  Future<List<_RemoteRelation>> _fetchRemoteRelationsLegacy(
+    supabase.SupabaseClient client,
+    String remoteId,
+  ) async {
+    final outgoing = await client
+        .from('friendships')
+        .select()
+        .eq('requester_id', remoteId);
+    final incoming = await client
+        .from('friendships')
+        .select()
+        .eq('recipient_id', remoteId);
+    final relations = <_RemoteRelation>[];
+    for (final row in [...outgoing, ...incoming]) {
+      final requester = row['requester_id'] as String;
+      final recipient = row['recipient_id'] as String;
+      final otherRemoteId = requester == remoteId ? recipient : requester;
+      final profile = await _fetchRemoteProfile(client, otherRemoteId);
+      relations.add(
+        _RemoteRelation(
+          id: row['id'] as String,
+          requesterId: requester,
+          recipientId: recipient,
+          status: row['status'] as String? ?? 'pending',
+          createdAt: row['created_at'] as String? ?? '',
+          updatedAt: row['updated_at'] as String? ?? '',
+          otherProfile: profile,
+        ),
+      );
+    }
+    return relations;
+  }
+
+  Future<Map<String, dynamic>?> _fetchRemoteProfile(
+    supabase.SupabaseClient client,
+    String remoteId,
+  ) async {
+    try {
+      return await client
+          .from('profiles')
+          .select()
+          .eq('id', remoteId)
+          .maybeSingle();
+    } on supabase.PostgrestException {
+      return null;
+    }
+  }
+
+  Future<void> _applyRemoteRelations(
+    int userId,
+    String remoteId,
+    List<_RemoteRelation> relations,
+  ) async {
+    final db = await _database.database;
+    final remoteById = {
+      for (final relation in relations) relation.id: relation,
+    };
+
+    final localCloudRows = await db.query(
+      'friendships',
+      where:
+          'remote_id IS NOT NULL AND (user_id = ? OR friend_id = ?) '
+          'AND status IN (?, ?)',
+      whereArgs: [userId, userId, 'pending', 'accepted'],
+    );
+    for (final relation in localCloudRows) {
+      final relationId = relation['remote_id'] as String?;
+      if (relationId == null || remoteById.containsKey(relationId)) continue;
+      await db.update(
+        'friendships',
+        {'status': 'removed'},
+        where: 'remote_id = ?',
+        whereArgs: [relationId],
+      );
+    }
+
+    for (final relation in relations) {
+      final otherRemoteId = relation.requesterId == remoteId
+          ? relation.recipientId
+          : relation.requesterId;
+      final friend = await _cacheRemoteProfileRow(
+        relation.otherProfile,
+        fallbackId: otherRemoteId,
+      );
+      if (friend?.id == null) continue;
+      final fromId = relation.requesterId == remoteId ? userId : friend!.id!;
+      final toId = relation.requesterId == remoteId ? friend!.id! : userId;
+      final requestedByMe = relation.requesterId == remoteId;
+      if (relation.status == 'accepted') {
+        await _insertLocalRelation(
+          db,
+          fromId,
+          toId,
+          relation.id,
+          'accepted',
+          relation.createdAt,
+          relation.updatedAt,
+          requestedByMe,
+        );
+        await _insertLocalRelation(
+          db,
+          toId,
+          fromId,
+          relation.id,
+          'accepted',
+          relation.createdAt,
+          relation.updatedAt,
+          requestedByMe,
+        );
+      } else {
+        await _insertLocalRelation(
+          db,
+          fromId,
+          toId,
+          relation.id,
+          'pending',
+          relation.createdAt,
+          relation.updatedAt,
+          requestedByMe,
+        );
+      }
     }
   }
 
@@ -423,34 +644,47 @@ class FriendRepository {
     String remoteId,
     String status,
     String createdAt,
+    String updatedAt,
+    bool requestedByMe,
   ) async {
+    // Une amitié déjà acceptée ne doit jamais redevenir une demande en attente
+    // si deux demandes croisées existent encore côté serveur.
+    if (status != 'accepted') {
+      final accepted = await db.query(
+        'friendships',
+        columns: ['user_id'],
+        where:
+            '((user_id = ? AND friend_id = ?) OR '
+            '(user_id = ? AND friend_id = ?)) AND status = ?',
+        whereArgs: [fromId, toId, toId, fromId, 'accepted'],
+        limit: 1,
+      );
+      if (accepted.isNotEmpty) return;
+    }
+    final effectiveUpdatedAt = updatedAt.isEmpty ? createdAt : updatedAt;
     await db.insert('friendships', {
       'user_id': fromId,
       'friend_id': toId,
       'remote_id': remoteId,
       'status': status,
       'created_at': createdAt,
+      'updated_at': effectiveUpdatedAt,
+      'requested_by_me': requestedByMe ? 1 : 0,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
-  Future<UserProfile?> _findOrCreateRemoteProfile(String remoteId) async {
-    final db = await _database.database;
-    final row = await _supabase!
-        .from('profiles')
-        .select()
-        .eq('id', remoteId)
-        .maybeSingle();
+  Future<UserProfile?> _cacheRemoteProfileRow(
+    Map<String, dynamic>? row, {
+    required String fallbackId,
+  }) async {
     if (row == null) return null;
-    final local = await db.query(
-      'profiles',
-      where: 'supabase_user_id = ?',
-      whereArgs: [remoteId],
-      limit: 1,
-    );
-    if (local.isNotEmpty) {
-      return _updateCachedRemoteProfile(db, local.first, row);
+    final normalized = Map<String, dynamic>.from(row)..['id'] = fallbackId;
+    if (normalized['pseudo'] == null) return null;
+    try {
+      return await _cacheRemoteProfile(normalized);
+    } on DatabaseException {
+      return null;
     }
-    return _cacheRemoteProfile(row);
   }
 
   Future<UserProfile> _cacheRemoteProfile(Map<String, dynamic> row) async {
@@ -540,4 +774,24 @@ class FriendRepository {
     }
     return UserProfile.fromMap({...localRow, ...updates});
   }
+}
+
+class _RemoteRelation {
+  const _RemoteRelation({
+    required this.id,
+    required this.requesterId,
+    required this.recipientId,
+    required this.status,
+    required this.createdAt,
+    required this.updatedAt,
+    required this.otherProfile,
+  });
+
+  final String id;
+  final String requesterId;
+  final String recipientId;
+  final String status;
+  final String createdAt;
+  final String updatedAt;
+  final Map<String, dynamic>? otherProfile;
 }

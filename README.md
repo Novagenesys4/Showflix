@@ -72,6 +72,10 @@ sombre ou claire aux couleurs violet `#8B5CF6` / rose `#EC4899`, avec les police
 ### Profil et social
 - Photo/avatar, nom, bio, statistiques et genre préféré.
 - **Amis** : demandes d’amitié à accepter, synchronisées entre appareils.
+- **Notifications** : cloche avec pastille, centre de notifications, acceptation
+  ou refus d’une demande directement depuis la notification. Les événements
+  arrivent en temps réel (Supabase Realtime), avec un rafraîchissement
+  périodique de secours.
 - **Listes partagées** : plusieurs listes par profil, privées ou visibles par les
   amis, lecture seule pour les autres, import d’un titre ou de toute la liste,
   synchronisées entre appareils.
@@ -221,7 +225,12 @@ Trois possibilités :
    ```
 
 3. **Dans l’application** : *Réglages → Clé API TMDB*, enregistrée dans
-   `SharedPreferences`. Elle est prioritaire sur la valeur du build.
+   `SharedPreferences`. Elle n’est utilisée que si aucune clé ni jeton n’a été
+   fourni à la compilation : **la valeur du build est toujours prioritaire**
+   et la clé locale est alors ignorée.
+
+Les clés fournies au build ne doivent jamais être écrites dans un fichier du
+dépôt, un commentaire ou un log. Utiliser `--dart-define` à chaque compilation.
 
 Créer une clé gratuitement sur <https://www.themoviedb.org/settings/api>.
 Les affiches distantes sont chargées depuis `image.tmdb.org`.
@@ -245,31 +254,37 @@ assurée par les politiques RLS PostgreSQL. Ne jamais utiliser une clé
 `service_role` ou `sb_secret_` dans l’application.
 
 SQLite reste la base locale : le lancement et les fonctionnalités locales ne
-dépendent pas d’une connexion Internet. **La création d’un compte et la
-recherche d’un pseudo pour ajouter un ami nécessitent Internet** : l’inscription
-crée d’abord le compte Supabase et vérifie l’unicité globale du pseudo avant
-son enregistrement local. Une fois connecté, l’application synchronise les
-titres, amis, listes et éléments de listes après modification, au retour dans
-l’application et au rétablissement du réseau.
+dépendent pas d’une connexion Internet. **La création d’un compte, la
+recherche d’un pseudo pour ajouter un ami et le changement de pseudonyme
+nécessitent Internet** : l’inscription crée d’abord le compte Supabase et
+vérifie l’unicité globale du pseudo avant son enregistrement local. Une fois
+connecté, l’application synchronise les titres, amis, listes, éléments de
+listes et réglages de profil après modification, au retour dans l’application
+et au rétablissement du réseau.
 
 Les modifications locales restent enregistrées dans SQLite hors ligne et sont
 envoyées à la reconnexion ; les conflits de titres/listes sont résolus par la
 dernière modification horodatée. Les suppressions hors ligne sont conservées
 jusqu’à leur envoi à Supabase. Les demandes d’amitié sont enregistrées dans le
-compte en ligne et restent aussi en cache local.
+compte en ligne et restent aussi en cache local. Le pseudo, qui sert
+d’identifiant de connexion, ne peut être modifié qu’avec une session en ligne
+correspondant au profil ; la bio, l’avatar et la visibilité sont appliqués
+localement puis poussés à la reconnexion.
 
 Avant la première connexion distante, exécuter les migrations SQL dans l’ordre
 des noms de fichiers depuis **Supabase → SQL Editor**. Si le schéma initial a
 déjà été installé, exécuter les migrations suivantes, dans l’ordre : visibilité
 des demandes d’amitié, horodatages de synchronisation, horodatage des éléments
-de listes, puis recherche de profils par pseudo. Après une mise à jour de
-l’application, exécuter toute nouvelle migration ajoutée au dossier.
+de listes, recherche de profils par pseudo, puis demande d’ami fiable et
+notifications temps réel (`20261209201000_friend_requests_notifications.sql`).
+Après une mise à jour de l’application, exécuter toute nouvelle migration
+ajoutée au dossier.
 
 ---
 
 ## Base de données
 
-- Fichier : **`showflix_v2.db`**, version de schéma **6**.
+- Fichier : **`showflix_v2.db`**, version de schéma **8**.
 - Créé au premier lancement, clés étrangères activées (`ON DELETE CASCADE`).
 - Aucune donnée de démonstration : une installation neuve est vide.
 
@@ -279,7 +294,7 @@ l’application, exécuter toute nouvelle migration ajoutée au dossier.
 profiles (
   id, pseudo UNIQUE COLLATE NOCASE, password_hash, password_salt,
   remember_me, avatar, bio, is_public, notifications_enabled,
-  autoplay_trailers, dark_mode, created_at
+  autoplay_trailers, dark_mode, settings_dirty, created_at
 )
 
 titres (
@@ -301,14 +316,23 @@ shared_list_items (
 
 friendships (
   user_id → profiles.id, friend_id → profiles.id,
-  status, remote_id, created_at, PRIMARY KEY (user_id, friend_id)
+  status, remote_id, created_at, updated_at, requested_by_me,
+  PRIMARY KEY (user_id, friend_id)
+)
+
+notifications (
+  id, user_id → profiles.id, type, title, body, profile_id,
+  friendship_remote_id, dedupe_key, is_read, created_at,
+  UNIQUE (user_id, dedupe_key)
 )
 ```
 
 Les genres sont stockés sous forme de liste JSON dans `titres.genres`.
 Les éléments de listes partagées conservent un instantané JSON du titre : une
 liste reste lisible même si le titre d’origine est supprimé. Les suppressions
-distantes en attente sont conservées dans `sync_tombstones`.
+distantes en attente sont conservées dans `sync_tombstones`. Le drapeau
+`profiles.settings_dirty` signale les réglages de profil (avatar, bio,
+visibilité) modifiés hors ligne, à pousser à la reconnexion.
 
 ---
 

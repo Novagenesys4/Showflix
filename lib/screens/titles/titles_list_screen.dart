@@ -16,6 +16,7 @@ import '../../widgets/app_buttons.dart';
 import '../../widgets/app_snackbar.dart';
 import '../../widgets/confirm_dialog.dart';
 import '../../widgets/empty_state.dart';
+import '../../widgets/notification_bell.dart';
 import '../../widgets/poster_image.dart';
 import '../../widgets/shared_list_dialogs.dart';
 import '../../widgets/showflix_logo.dart';
@@ -97,6 +98,8 @@ class _TitlesListScreenState extends ConsumerState<TitlesListScreen> {
                         ),
                       ),
                       const SizedBox(width: 10),
+                      const NotificationBell(),
+                      const SizedBox(width: 8),
                       SurfaceIconButton(
                         icon: Icons.share_rounded,
                         tooltip: 'Partager ma liste',

@@ -6,6 +6,7 @@ import '../data/database/app_database.dart';
 import '../data/models/user_profile.dart';
 import '../data/repositories/auth_repository.dart';
 import '../data/repositories/friend_repository.dart';
+import '../data/repositories/notification_repository.dart';
 import '../data/repositories/shared_list_repository.dart';
 import '../data/repositories/titre_repository.dart';
 import '../services/image_storage_service.dart';
@@ -55,6 +56,10 @@ final friendRepositoryProvider = Provider<FriendRepository>((ref) {
     ref.watch(databaseProvider),
     ref.watch(supabaseClientProvider),
   );
+});
+
+final notificationRepositoryProvider = Provider<NotificationRepository>((ref) {
+  return NotificationRepository(ref.watch(databaseProvider));
 });
 
 final imageStorageProvider = Provider<ImageStorageService>((ref) {

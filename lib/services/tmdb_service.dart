@@ -72,20 +72,38 @@ class TmdbTitleDetails {
 }
 
 class TmdbService {
-  TmdbService(this._preferences);
+  TmdbService(
+    this._preferences, {
+    String? compiledApiKey,
+    String? compiledReadToken,
+    this.client,
+  }) : _compiledApiKey = (compiledApiKey ?? ApiConfig.tmdbApiKey).trim(),
+       _compiledReadToken = (compiledReadToken ?? ApiConfig.tmdbReadToken)
+           .trim();
 
   final SharedPreferences _preferences;
+  final String _compiledApiKey;
+  final String _compiledReadToken;
+
+  /// Client HTTP injectable (tests) ; `null` utilise `http.get`.
+  final http.Client? client;
 
   String get _manualKey =>
       _preferences.getString(ApiConfig.tmdbKeyPreference)?.trim() ?? '';
 
-  String get _apiKey =>
-      _manualKey.isNotEmpty ? _manualKey : ApiConfig.tmdbApiKey;
+  /// Une clé transmise à la compilation est prioritaire sur la clé saisie
+  /// dans les réglages, quel que soit l'ordre de saisie.
+  bool get hasCompiledCredentials =>
+      _compiledApiKey.isNotEmpty || _compiledReadToken.isNotEmpty;
+
+  String get _apiKey => hasCompiledCredentials ? _compiledApiKey : _manualKey;
 
   bool get hasCredentials =>
-      _apiKey.isNotEmpty || ApiConfig.tmdbReadToken.isNotEmpty;
+      _apiKey.isNotEmpty || _compiledReadToken.isNotEmpty;
 
-  bool get isUsingManualKey => _manualKey.isNotEmpty;
+  bool get isUsingManualKey => !hasCompiledCredentials && _manualKey.isNotEmpty;
+
+  bool get isUsingCompiledKey => hasCompiledCredentials;
 
   Future<void> saveManualKey(String key) async {
     final cleaned = key.trim();
@@ -97,16 +115,16 @@ class TmdbService {
   }
 
   Map<String, String> get _headers => {
-        'Accept': 'application/json',
-        if (ApiConfig.tmdbReadToken.isNotEmpty)
-          'Authorization': 'Bearer ${ApiConfig.tmdbReadToken}',
-      };
+    'Accept': 'application/json',
+    if (_compiledReadToken.isNotEmpty)
+      'Authorization': 'Bearer $_compiledReadToken',
+  };
 
   Map<String, String> _queryParameters(Map<String, String> extra) => {
-        'language': 'fr-FR',
-        if (ApiConfig.tmdbReadToken.isEmpty) 'api_key': _apiKey,
-        ...extra,
-      };
+    'language': 'fr-FR',
+    if (_compiledReadToken.isEmpty) 'api_key': _apiKey,
+    ...extra,
+  };
 
   Future<List<TmdbSearchResult>> search(String query) async {
     final cleaned = query.trim();
@@ -154,8 +172,7 @@ class TmdbService {
                 ? null
                 : '${ApiConfig.tmdbImageBase}$posterPath',
             overview: (item['overview'] ?? '').toString(),
-            voteAverage:
-                (item['vote_average'] as num?)?.toDouble() ?? 0,
+            voteAverage: (item['vote_average'] as num?)?.toDouble() ?? 0,
           );
         })
         .where((item) => item.title.trim().isNotEmpty)
@@ -235,7 +252,9 @@ class TmdbService {
       searchResult: result,
       synopsis: (payload['overview'] ?? '').toString().trim(),
       genres: genres,
-      duration: duration > 0 ? duration : (result.type == TitreType.serie ? 45 : 120),
+      duration: duration > 0
+          ? duration
+          : (result.type == TitreType.serie ? 45 : 120),
       director: director,
       actors: actors.join(', '),
       platform: platform,
@@ -255,12 +274,15 @@ class TmdbService {
       final payload = await _getJson(uri);
       final results = payload['results'];
       if (results is Map) {
-        final providers = _providerNames(results['FR']) ??
+        final providers =
+            _providerNames(results['FR']) ??
             _providerNames(results['US']) ??
-            _providerNames(results.values.firstWhere(
-              (value) => value is Map,
-              orElse: () => null,
-            ));
+            _providerNames(
+              results.values.firstWhere(
+                (value) => value is Map,
+                orElse: () => null,
+              ),
+            );
         if (providers != null && providers.isNotEmpty) {
           return _mapPlatform(providers.first);
         }
@@ -289,9 +311,10 @@ class TmdbService {
 
   Future<Map<String, dynamic>> _getJson(Uri uri) async {
     try {
-      final response = await http
-          .get(uri, headers: _headers)
-          .timeout(const Duration(seconds: 20));
+      final request =
+          client?.get(uri, headers: _headers) ??
+          http.get(uri, headers: _headers);
+      final response = await request.timeout(const Duration(seconds: 20));
       if (response.statusCode == 401) {
         throw const TmdbException(
           'Clé TMDB invalide. Vérifiez-la dans les réglages.',

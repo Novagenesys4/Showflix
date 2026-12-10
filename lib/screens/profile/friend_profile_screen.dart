@@ -9,6 +9,7 @@ import '../../data/models/shared_list.dart';
 import '../../data/models/titre.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/auth_provider.dart';
+import '../../providers/notifications_provider.dart';
 import '../../providers/social_providers.dart';
 import '../../providers/titres_provider.dart';
 import '../../widgets/app_buttons.dart';
@@ -363,20 +364,28 @@ class _FriendBody extends ConsumerWidget {
   Future<void> _addFriend(BuildContext context, WidgetRef ref) async {
     final me = ref.read(authProvider);
     if (me?.id == null) return;
-    await ref.read(friendRepositoryProvider).addFriend(me!.id!, friendId);
+    try {
+      await ref.read(friendRepositoryProvider).addFriend(me!.id!, friendId);
+    } catch (error) {
+      if (!context.mounted) return;
+      AppSnackBar.show(
+        context,
+        'Demande non envoyée : $error',
+        error: true,
+      );
+      return;
+    }
     ref.invalidate(friendProfileProvider(friendId));
     ref.invalidate(friendRequestsProvider);
     ref.invalidate(friendsProvider);
     ref.invalidate(friendSuggestionsProvider);
     ref.invalidate(friendsCountProvider);
+    ref.invalidate(notificationsProvider);
     if (!context.mounted) return;
     AppSnackBar.show(context, 'Demande d’amitié envoyée.');
   }
 
-  Future<void> _acceptFriendRequest(
-    BuildContext context,
-    WidgetRef ref,
-  ) async {
+  Future<void> _acceptFriendRequest(BuildContext context, WidgetRef ref) async {
     final me = ref.read(authProvider);
     if (me?.id == null) return;
     await ref
@@ -386,6 +395,7 @@ class _FriendBody extends ConsumerWidget {
     ref.invalidate(friendRequestsProvider);
     ref.invalidate(friendsProvider);
     ref.invalidate(friendsCountProvider);
+    ref.invalidate(notificationsProvider);
     if (!context.mounted) return;
     AppSnackBar.show(context, 'Demande acceptée.');
   }
@@ -402,6 +412,7 @@ class _FriendBody extends ConsumerWidget {
     ref.invalidate(friendProfileProvider(friendId));
     ref.invalidate(friendRequestsProvider);
     ref.invalidate(friendSuggestionsProvider);
+    ref.invalidate(notificationsProvider);
     if (!context.mounted) return;
     AppSnackBar.show(context, 'Demande refusée.');
   }

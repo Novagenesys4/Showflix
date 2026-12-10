@@ -120,13 +120,36 @@ class AuthNotifier extends Notifier<UserProfile?> {
     }
 
     await _repository.updateProfile(updated);
+    // Les réglages restent utilisables hors ligne ; ils sont poussés vers le
+    // compte en ligne dès qu'une session correspondante est disponible.
+    await _repository.markSettingsDirty(updated.id);
+    await _repository.pushRemoteSettings(updated);
     state = updated;
     ref.invalidate(profilesProvider);
   }
 
   Future<void> logout() async {
+    final current = state;
+    final client = ref.read(supabaseClientProvider);
     state = null;
+    // Après une déconnexion explicite, la connexion rapide ne doit plus
+    // rouvrir le profil : sans mot de passe, aucune session Supabase ne peut
+    // être rétablie et la synchronisation resterait silencieusement inactive.
+    if (current?.id != null) {
+      try {
+        await _repository.setRememberMe(current!.id!, false);
+      } catch (_) {
+        // La déconnexion locale reste effective.
+      }
+    }
     ref.invalidate(profilesProvider);
+    try {
+      // Ferme aussi la session Supabase : sans cela, un autre profil local
+      // pourrait synchroniser ses données avec le compte en ligne précédent.
+      await client?.auth.signOut();
+    } catch (_) {
+      // La déconnexion locale reste effective même hors ligne.
+    }
   }
 
   Future<void> deleteAccount(String password) async {
